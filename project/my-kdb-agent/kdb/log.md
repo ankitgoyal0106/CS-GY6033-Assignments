@@ -11,3 +11,6 @@
 * **BindTable** (ankitgoyal): bound https://kdb.aegean.ai/vla/classes/contested to table contested
 * **BindTable** (ankitgoyal): bound https://kdb.aegean.ai/vla/classes/computation to table computations
 * **BindTable** (ankitgoyal): bound https://kdb.aegean.ai/vla/classes/analysis to table analyses
+* **SeedOntology** (ankitgoyal): seeded the datasets ontology, 8 pages written
+* **SeedOntology** (ankitgoyal): seeded the robotics ontology, 31 pages written
+* **SeedOntology** (ankitgoyal): seeded the vla-datasets ontology, 8 pages written
