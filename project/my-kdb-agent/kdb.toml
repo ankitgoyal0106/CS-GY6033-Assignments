@@ -35,3 +35,12 @@ reasoning_effort = "none"
 # s3_endpoint = "http://localhost:9000"
 # key_env = "RUSTFS_ACCESS_KEY"
 # secret_env = "RUSTFS_SECRET_KEY"
+
+[lake]
+catalog = "lake/catalog.ducklake"
+data_path = "s3://kdb/lake/"
+team = "ankitgoyal"
+iri_base = "https://data.aegean.ai/vla/ankitgoyal/"
+s3_endpoint = "http://localhost:9000"
+key_env = "RUSTFS_ACCESS_KEY"
+secret_env = "RUSTFS_SECRET_KEY"
