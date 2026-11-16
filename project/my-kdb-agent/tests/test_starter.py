@@ -28,6 +28,7 @@ from kdb_tools.tools import KdbTools
 from kdbagent import ask, cli, ingest
 from kdbagent import lake as KL
 
+
 STARTER = Path(__file__).resolve().parents[1]
 QUOTE = "OpenVLA is trained on 970k robot episodes."
 RESULT_QUOTE = "OpenVLA reaches 53.7 percent success on LIBERO-Long."
@@ -149,8 +150,16 @@ def test_reasoning_effort_reaches_both_agents(tmp_path):
     cfg = config.load(tmp_path / "kdb.toml")
     assert config.settings_from(cfg) == {"openai_reasoning_effort": "none"}
     model = scripted({"facts": []})[0]
-    assert ingest.make_agent(model, settings=config.settings_from(cfg)).model_settings == {"openai_reasoning_effort": "none"}
     assert ask.make_agent(model, settings=config.settings_from(cfg)).model_settings == {"openai_reasoning_effort": "none"}
+
+    settings = ingest.make_agent(
+        model,
+        settings=config.settings_from(cfg),
+    ).model_settings
+
+    assert settings["openai_reasoning_effort"] == "none"
+    assert settings["max_tokens"] == 8192
+
 
 
 def test_without_reasoning_effort_nothing_is_sent(tmp_path):
@@ -272,13 +281,31 @@ FACT = {"entity": "OpenVLA", "kind": "model", "sentence": "OpenVLA reaches 53.7%
         "page": 1}
 
 
-def test_ingest_registers_the_paper_and_leaves_the_rows_to_you(ctx, paper):
+
+def test_ingest_registers_paper_and_writes_model(ctx, paper):
     agent = ingest.make_agent(scripted({"facts": [FACT]})[0])
-    with pytest.raises(NotImplementedError, match="UpsertObjects") as e:
-        ingest.ingest(ctx, paper, agent, context=32768)
-    assert "dry_run" in str(e.value)
+
+    done = ingest.ingest(ctx, paper, agent, context=32768)
+
+    # Verify the PDF was registered.
     row = M.lookup(ctx.lake, M.sha256_of(paper.read_bytes()))
-    assert row["origin"] == "https://arxiv.org/abs/2406.09246" and ctx.store.exists(row["object_key"])
+
+    assert row["origin"] == "https://arxiv.org/abs/2406.09246"
+    assert ctx.store.exists(row["object_key"])
+
+    # Verify the model was written.
+    iri = ctx.iri_base + "models/openvla"
+
+    assert done.rows == [f"models/{iri}"]
+
+    saved = ctx.lake.con.execute(
+        "SELECT title FROM models WHERE iri = ?",
+        [iri],
+    ).fetchone()
+
+    assert saved == ("OpenVLA",)
+    assert done.checked.errors == []
+
 
 
 def seed_robotics_terms(ctx):
@@ -346,11 +373,22 @@ def test_ingest_then_the_checks_then_export_and_restore(ctx, paper, initialized,
     ctx.lake = Lake.open(load_config(initialized / "kdb.toml"))  # for the fixture to close
 
 
-def test_kdb_ingest_says_write_rows_is_yours(initialized, paper, monkeypatch, capsys):
-    monkeypatch.setattr(config, "model_from", lambda cfg: scripted({"facts": [FACT]})[0])
-    assert kdb(initialized, "ingest", str(paper)) == 2
-    err = capsys.readouterr().err
-    assert "not written yet" in err and "UpsertObjects" in err
+
+def test_kdb_ingest_cli_succeeds(initialized, paper, monkeypatch, capsys):
+    monkeypatch.setattr(
+        config,
+        "model_from",
+        lambda cfg: scripted({"facts": [FACT]})[0],
+    )
+
+    # The CLI should now succeed because write_rows is implemented.
+    assert kdb(initialized, "ingest", str(paper)) == 0
+
+    output = capsys.readouterr().out
+
+    assert "1 facts" in output
+    assert "1 rows written" in output
+
 
 
 # --- ask ---
@@ -398,3 +436,986 @@ def test_a_model_run_that_fails_is_a_clear_message(initialized, monkeypatch, cap
     assert kdb(initialized, "ask", "What is OpenVLA?") == 1
     assert capsys.readouterr().err == ("kdb ask: the model run failed: Exceeded maximum retries (1) for output "
                                        "validation\n")
+
+
+def test_locate_evidence_valid_quote(ctx, paper):
+    # Register the PDF in the database.
+    registered = ingest.register(ctx, paper)
+
+    # Create a fact containing a quote that exists in the PDF.
+    fact = ingest.Fact(**FACT)
+
+    # Locate the evidence.
+    evidence = ingest.locate_evidence(ctx, registered, fact)
+
+    # Verify the returned evidence.
+    assert evidence["sha256"] == registered.sha256
+    assert evidence["page"] == 1
+    assert evidence["quote"] == RESULT_QUOTE
+
+    # Verify that the bounding box is valid.
+    bbox = evidence["bbox"]
+    assert len(bbox) == 4
+    assert bbox[0] < bbox[2]
+    assert bbox[1] < bbox[3]
+
+
+def test_locate_evidence_invalid_quote(ctx, paper):
+    # Register the PDF.
+    registered = ingest.register(ctx, paper)
+
+    # Create a fact with a quote that does NOT exist.
+    fact = ingest.Fact(
+        **{
+            **FACT,
+            "quote": "This sentence does not appear in the PDF.",
+        }
+    )
+
+    # Our function should reject the invalid quote.
+    with pytest.raises(ValueError, match="Quote not found"):
+        ingest.locate_evidence(ctx, registered, fact)
+
+
+def test_annotate_facts_valid_quote(ctx, paper):
+    # Register the original PDF.
+    registered = ingest.register(ctx, paper)
+
+    # Create a fact with a valid quote.
+    fact = ingest.Fact(**FACT)
+
+    # Count registered media before annotation.
+    before = ctx.lake.con.execute(
+        "SELECT COUNT(*) FROM kdb.media"
+    ).fetchone()[0]
+
+    # Create the annotated PDF.
+    evidence = ingest.annotate_facts(ctx, registered, [fact])
+
+    annotated = ctx.root / "annotated" / paper.name
+
+    # Verify the output file and evidence.
+    assert annotated.exists()
+    assert annotated.read_bytes().startswith(b"%PDF-")
+    assert len(evidence) == 1
+    assert evidence[0]["quote"] == RESULT_QUOTE
+    assert evidence[0]["page"] == 1
+
+    # Verify the annotated PDF was registered.
+    row = M.lookup(ctx.lake, M.sha256_of(annotated.read_bytes()))
+    assert row is not None
+    assert row["origin"] == "highlights by kdb ingest"
+
+    after = ctx.lake.con.execute(
+        "SELECT COUNT(*) FROM kdb.media"
+    ).fetchone()[0]
+
+    assert after == before + 1
+
+
+def test_annotate_facts_invalid_quote(ctx, paper):
+    registered = ingest.register(ctx, paper)
+
+    # Create a fact containing a nonexistent quote.
+    fact = ingest.Fact(
+        **{
+            **FACT,
+            "quote": "This quote does not exist in the PDF.",
+        }
+    )
+
+    annotated = ctx.root / "annotated" / paper.name
+
+    # Invalid evidence must be rejected.
+    with pytest.raises(ValueError, match="Quote not found"):
+        ingest.annotate_facts(ctx, registered, [fact])
+
+    # No annotated PDF should be created.
+    assert not annotated.exists()
+
+
+def test_write_rows_creates_model_row(ctx, paper):
+    # Register our synthetic test PDF.
+    registered = ingest.register(ctx, paper)
+
+    # Create a fact supported by the PDF.
+    fact = ingest.Fact(
+        entity="OpenVLA",
+        kind="model",
+        sentence="OpenVLA is trained on 970k robot episodes.",
+        quote=QUOTE,
+        page=1,
+    )
+
+    # Write the fact into the lake.
+    rows = ingest.write_rows(ctx, registered, [fact])
+
+    iri = ctx.iri_base + "models/openvla"
+
+    # Verify the returned row identifier.
+    assert rows == [f"models/{iri}"]
+
+    # Verify the row actually exists in DuckLake.
+    saved = ctx.lake.con.execute(
+        "SELECT title FROM models WHERE iri = ?",
+        [iri],
+    ).fetchone()
+
+    assert saved == ("OpenVLA",)
+
+    # Verify evidence grounding.
+    checked = ingest.check(ctx, rows)
+
+    assert checked.errors == []
+    assert checked.warnings == []
+
+
+def test_write_paper_row(ctx, paper):
+    registered = ingest.register(ctx, paper)
+
+    row_id = ingest.write_paper_row(
+        ctx,
+        registered,
+        title="Synthetic Test Research Paper",
+        version="v1",
+    )
+
+    iri = ctx.iri_base + "papers/2406.09246"
+
+    assert row_id == f"papers/{iri}"
+
+    saved = ctx.lake.con.execute(
+        """
+        SELECT title, arxiv_id, version, media
+        FROM papers
+        WHERE iri = ?
+        """,
+        [iri],
+    ).fetchone()
+
+    assert saved == (
+        "Synthetic Test Research Paper",
+        "2406.09246",
+        "v1",
+        registered.sha256,
+    )
+
+
+def test_end_to_end_one_model(ctx, paper):
+    # Create a Pydantic AI agent with a scripted response.
+    # No OpenRouter API call is needed.
+    model, _ = scripted({"facts": [FACT]})
+    agent = ingest.make_agent(model, root=ctx.root)
+
+    # Run the complete ingestion pipeline.
+    done = ingest.ingest(
+        ctx,
+        paper,
+        agent,
+        context=32768,
+    )
+
+    iri = ctx.iri_base + "models/openvla"
+
+    # 1. Verify the model row was written.
+    assert done.rows == [f"models/{iri}"]
+
+    saved = ctx.lake.con.execute(
+        "SELECT title FROM models WHERE iri = ?",
+        [iri],
+    ).fetchone()
+
+    assert saved == ("OpenVLA",)
+
+    # 2. Verify the annotated PDF was created.
+    annotated = ctx.root / "annotated" / paper.name
+    assert annotated.exists()
+
+    # 3. Verify database and evidence checks passed.
+    assert done.checked.errors == []
+    assert done.checked.warnings == []
+
+
+def test_write_rows_multiple_model_facts(ctx, paper):
+    registered = ingest.register(ctx, paper)
+
+    # Two different facts about the same model.
+    facts = [
+        ingest.Fact(
+            entity="OpenVLA",
+            kind="model",
+            sentence="OpenVLA was trained on 970k robot episodes.",
+            quote=QUOTE,
+            page=1,
+        ),
+        ingest.Fact(
+            entity="OpenVLA",
+            kind="model",
+            sentence="OpenVLA achieved 53.7% on LIBERO-Long.",
+            quote=RESULT_QUOTE,
+            page=1,
+        ),
+    ]
+
+    rows = ingest.write_rows(ctx, registered, facts)
+
+    iri = ctx.iri_base + "models/openvla"
+
+    # Both facts should produce only one model row.
+    assert rows == [f"models/{iri}"]
+
+    # The model row must contain evidence for both facts.
+    import json
+
+    saved = ctx.lake.con.execute(
+        "SELECT evidence FROM models WHERE iri = ?",
+        [iri],
+    ).fetchone()
+
+    assert saved is not None
+
+    evidence = json.loads(saved[0]) if isinstance(saved[0], str) else saved[0]
+    assert len(evidence) == 2
+
+    # Verify the evidence is valid.
+    checked = ingest.check(ctx, rows)
+
+    assert checked.errors == []
+    assert checked.warnings == []
+
+
+
+def test_write_rows_preserves_existing_evidence(ctx, paper):
+    registered = ingest.register(ctx, paper)
+
+    first = ingest.Fact(
+        entity="OpenVLA",
+        kind="model",
+        sentence="OpenVLA was trained on 970k robot episodes.",
+        quote=QUOTE,
+        page=1,
+    )
+
+    second = ingest.Fact(
+        entity="OpenVLA",
+        kind="model",
+        sentence="OpenVLA achieved 53.7% on LIBERO-Long.",
+        quote=RESULT_QUOTE,
+        page=1,
+    )
+
+    # Two separate writes, simulating incremental ingestion.
+    ingest.write_rows(ctx, registered, [first])
+    ingest.write_rows(ctx, registered, [second])
+
+    iri = ctx.iri_base + "models/openvla"
+
+    saved = ctx.lake.con.execute(
+        "SELECT evidence FROM models WHERE iri = ?",
+        [iri],
+    ).fetchone()
+
+    assert saved is not None
+
+    import json
+    evidence = json.loads(saved[0]) if isinstance(saved[0], str) else saved[0]
+
+    # Both original and new evidence must remain.
+    quotes = {item["quote"] for item in evidence}
+
+    assert QUOTE in quotes
+    assert RESULT_QUOTE in quotes
+    assert len(evidence) == 2
+
+
+
+
+def test_annotate_facts_preserves_previous_highlights(ctx, paper):
+    import pymupdf
+
+    registered = ingest.register(ctx, paper)
+
+    first = ingest.Fact(
+        entity="OpenVLA",
+        kind="model",
+        sentence="OpenVLA was trained on 970k episodes.",
+        quote=QUOTE,
+        page=1,
+    )
+
+    second = ingest.Fact(
+        entity="OpenVLA",
+        kind="model",
+        sentence="OpenVLA achieved 53.7% success.",
+        quote=RESULT_QUOTE,
+        page=1,
+    )
+
+    # Simulate two separate ingestion passes.
+    ingest.annotate_facts(ctx, registered, [first])
+    ingest.annotate_facts(ctx, registered, [second])
+
+    annotated = ctx.root / "annotated" / paper.name
+
+    # Verify that the annotated PDF exists.
+    assert annotated.exists()
+
+    # Both highlights should exist in the final PDF.
+    with pymupdf.open(annotated) as doc:
+        # Keep the page object alive while reading annotations.
+        page = doc[0]
+
+        highlight_count = sum(
+            1
+            for ann in (page.annots() or [])
+            if ann.type[1] == "Highlight"
+        )
+
+        assert highlight_count >= 2
+
+
+
+def test_structured_extraction_schema():
+    data = {
+        "models": [
+            {
+                "name": "OpenVLA",
+                "quote": QUOTE,
+                "page": 1,
+            }
+        ],
+        "results": [
+            {
+                "model": "OpenVLA",
+                "value": 53.7,
+                "metric": "success rate",
+                "benchmark": "LIBERO-Long",
+                "quote": RESULT_QUOTE,
+                "page": 1,
+            }
+        ],
+    }
+
+    extracted = ingest.ChunkFacts.model_validate(data)
+
+    assert extracted.models[0].name == "OpenVLA"
+    assert extracted.models[0].aliases == []
+
+    assert extracted.results[0].value == 53.7
+    assert extracted.results[0].benchmark == "LIBERO-Long"
+
+    # Optional fields can be omitted.
+    assert extracted.results[0].trials is None
+    assert extracted.results[0].perturbation is None
+
+    # Empty categories are allowed.
+    assert extracted.datasets == []
+    assert extracted.training == []
+
+
+def test_collect_chunk_facts(paper):
+    response = {
+        "models": [
+            {
+                "name": "OpenVLA",
+                "quote": QUOTE,
+                "page": 1,
+            }
+        ],
+        "results": [
+            {
+                "model": "OpenVLA",
+                "value": 53.7,
+                "metric": "success rate",
+                "quote": RESULT_QUOTE,
+                "page": 1,
+            }
+        ],
+        "paper_title": "OpenVLA: An Open-Source Vision-Language-Action Model",
+    }
+
+    model, _ = scripted(response)
+    agent = ingest.make_agent(model)
+
+    collected = ingest.collect_chunk_facts(
+        agent,
+        paper,
+        context=32768,
+    )
+
+    assert len(collected.models) == 1
+    assert collected.models[0].name == "OpenVLA"
+
+    assert len(collected.results) == 1
+    assert collected.results[0].value == 53.7
+
+    assert collected.datasets == []
+    assert collected.training == []
+    assert collected.paper_title == "OpenVLA: An Open-Source Vision-Language-Action Model"
+
+
+
+def test_annotate_model_fact(ctx, paper):
+    registered = ingest.register(ctx, paper)
+
+    # Use our new structured extraction class.
+    fact = ingest.ModelFact(
+        name="OpenVLA",
+        quote=QUOTE,
+        page=1,
+    )
+
+    # Verify and annotate the evidence.
+    evidence = ingest.annotate_facts(
+        ctx, registered, [fact]
+    )
+
+    assert len(evidence) == 1
+    assert evidence[0]["quote"] == QUOTE
+    assert evidence[0]["page"] == 1
+    assert evidence[0]["sha256"] == registered.sha256
+
+    # Verify the annotated PDF was created.
+    annotated = ctx.root / "annotated" / paper.name
+    assert annotated.exists()
+
+
+def test_write_rows_structured_model(ctx, paper):
+    registered = ingest.register(ctx, paper)
+
+    fact = ingest.ModelFact(
+        name="OpenVLA",
+        quote=QUOTE,
+        page=1,
+    )
+
+    rows = ingest.write_rows(ctx, registered, [fact])
+
+    iri = ctx.iri_base + "models/openvla"
+
+    assert rows == [f"models/{iri}"]
+
+    saved = ctx.lake.con.execute(
+        "SELECT title FROM models WHERE iri = ?",
+        [iri],
+    ).fetchone()
+
+    assert saved == ("OpenVLA",)
+
+    checked = ingest.check(ctx, rows)
+    assert checked.errors == []
+    assert checked.warnings == []
+
+
+def test_write_rows_training(ctx, paper):
+    quote = "OpenVLA was trained on the Open X-Embodiment dataset."
+
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=12)
+    pdf.cell(0, 10, quote)
+
+    path = paper.parent / "synthetic-training-test.pdf"
+    pdf.output(str(path))
+
+    registered = ingest.register(
+        ctx, path, origin="synthetic-test"
+    )
+
+    fact = ingest.TrainingFact(
+        model="OpenVLA",
+        dataset="Open X-Embodiment",
+        quote=quote,
+        page=1,
+    )
+
+    rows = ingest.write_rows(ctx, registered, [fact])
+
+    iri = (
+        ctx.iri_base
+        + "trained_on/openvla--open-x-embodiment--unspecified"
+    )
+
+    assert rows == [f"trained_on/{iri}"]
+
+    saved = ctx.lake.con.execute(
+        "SELECT model, dataset, evidence "
+        "FROM trained_on WHERE iri = ?",
+        [iri],
+    ).fetchone()
+
+    assert saved is not None
+    assert saved[0] == ctx.iri_base + "models/openvla"
+    assert saved[1] == ctx.iri_base + "datasets/open-x-embodiment"
+    assert saved[2]
+
+
+def test_write_rows_result(ctx, paper):
+    registered = ingest.register(ctx, paper)
+
+    model_fact = ingest.ModelFact(
+        name="OpenVLA",
+        quote=QUOTE,
+        page=1,
+    )
+
+    result_fact = ingest.ResultFact(
+        model="OpenVLA",
+        value=53.7,
+        metric="success rate",
+        quote=RESULT_QUOTE,
+        page=1,
+    )
+
+    rows = ingest.write_rows(
+        ctx, registered, [model_fact, result_fact]
+    )
+
+    assert len(rows) == 2
+    assert any(row.startswith("models/") for row in rows)
+    assert any(row.startswith("results/") for row in rows)
+
+    saved = ctx.lake.con.execute(
+        "SELECT model, value, metric, evidence FROM results"
+    ).fetchone()
+
+    assert saved is not None
+    assert saved[0] == ctx.iri_base + "models/openvla"
+    assert saved[1] == 53.7
+    assert saved[2] == "success rate"
+    assert saved[3]
+
+
+def test_ingest_structured_result(ctx, paper):
+    seed_robotics_terms(ctx)
+    response = {
+        "models": [
+            {
+                "name": "OpenVLA",
+                "quote": QUOTE,
+                "page": 1,
+            }
+        ],
+        "results": [
+            {
+                "model": "OpenVLA",
+                "value": 53.7,
+                "metric": "success rate",
+                "task": "Pick and place",
+                "benchmark": "LIBERO",
+                "suite": "LIBERO-Long",
+                "embodiment": "Franka Panda",
+                "trials_reported": False,
+                "quote": RESULT_QUOTE,
+                "page": 1,
+            }
+        ],
+    }
+
+    model, _ = scripted(response)
+    agent = ingest.make_agent(model)
+
+    done = ingest.ingest(
+        ctx,
+        paper,
+        agent,
+        context=32768,
+    )
+    # print("Validation errors:", [(p.rule, p.message) for p in done.checked.errors])
+    # print("Validation warnings:", [(p.rule, p.message) for p in done.checked.warnings])
+
+    assert len(done.facts) == 2
+    assert len(done.rows) == 2
+
+    assert any(row.startswith("models/") for row in done.rows)
+    assert any(row.startswith("results/") for row in done.rows)
+
+    saved = ctx.lake.con.execute(
+        "SELECT value, metric FROM results"
+    ).fetchone()
+
+    assert saved == (53.7, "success rate")
+    assert done.checked.errors == []
+    assert done.checked.warnings == []
+
+
+
+def test_write_rows_structured_dataset(ctx, paper):
+    quote = "Open X-Embodiment demonstrations were collected by teleoperation."
+
+    # Step 1: Create a synthetic PDF with supporting evidence.
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=12)
+    pdf.cell(0, 10, quote)
+
+    path = paper.parent / "synthetic-dataset-test.pdf"
+    pdf.output(str(path))
+
+    registered = ingest.register(
+        ctx,
+        path,
+        origin="synthetic-test",
+    )
+
+    # Step 2: Create a structured dataset fact.
+    fact = ingest.DatasetFact(
+        name="Open X-Embodiment",
+        collection=["Teleoperation"],
+        quote=quote,
+        page=1,
+    )
+
+    # Step 3: Copy the complete dataset ontology hierarchy.
+    for domain in ("datasets", "vla-datasets"):
+        shutil.copytree(
+            STARTER / "kdb" / "ontology" / domain,
+            ctx.root / "ontology" / domain,
+            dirs_exist_ok=True,
+        )
+
+    # Step 4: Write the dataset row.
+    rows = ingest.write_rows(ctx, registered, [fact])
+
+    iri = ctx.iri_base + "datasets/open-x-embodiment"
+
+    assert rows == [f"datasets/{iri}"]
+
+    # Step 5: Verify the stored data.
+    saved = ctx.lake.con.execute(
+        "SELECT title, collection, evidence "
+        "FROM datasets WHERE iri = ?",
+        [iri],
+    ).fetchone()
+
+    assert saved is not None
+    assert saved[0] == "Open X-Embodiment"
+
+    expected_collection_iri = (
+        "https://kdb.aegean.ai/vla-datasets/collection/teleoperation"
+    )
+
+    assert expected_collection_iri in str(saved[1])
+    assert saved[2]
+
+    # Step 6: Validate the dataset against the ontology.
+    checked = ingest.check(ctx, rows)
+
+    assert checked.errors == [], [
+        (p.rule, p.message) for p in checked.errors
+    ]
+
+    assert checked.warnings == [], [
+        (p.rule, p.message) for p in checked.warnings
+    ]
+
+
+def test_ingest_all_five_tables(ctx, paper):
+    title = "Synthetic VLA Research Study"
+
+    dataset_quote = (
+        "The Test Robot Dataset was collected through teleoperation."
+    )
+    training_quote = (
+        "OpenVLA was pretrained on the Test Robot Dataset."
+    )
+
+    # Step 1: Create a synthetic research paper.
+    pdf = FPDF(unit="pt", format="letter")
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=10)
+
+    lines = [
+        title,
+        QUOTE,
+        RESULT_QUOTE,
+        dataset_quote,
+        training_quote,
+        *TERM_QUOTES.values(),
+    ]
+
+    for i, line in enumerate(lines):
+        pdf.text(72, 100 + 20 * i, line)
+
+    # Use the existing temporary test-paper path.
+    pdf.output(str(paper))
+
+    # Step 2: Prepare the complete ontology hierarchy.
+    seed_robotics_terms(ctx)
+
+    for domain in ("datasets", "vla-datasets"):
+        shutil.copytree(
+            STARTER / "kdb" / "ontology" / domain,
+            ctx.root / "ontology" / domain,
+            dirs_exist_ok=True,
+        )
+
+    # Step 3: Simulate AI extraction for all five tables.
+    response = {
+        "paper_title": title,
+
+        "models": [
+            {
+                "name": "OpenVLA",
+                "quote": QUOTE,
+                "page": 1,
+            }
+        ],
+
+        "datasets": [
+            {
+                "name": "Test Robot Dataset",
+                "collection": ["Teleoperation"],
+                "quote": dataset_quote,
+                "page": 1,
+            }
+        ],
+
+        "training": [
+            {
+                "model": "OpenVLA",
+                "dataset": "Test Robot Dataset",
+                "role": "Pretraining",
+                "quote": training_quote,
+                "page": 1,
+            }
+        ],
+
+        "results": [
+            {
+                "model": "OpenVLA",
+                "value": 53.7,
+                "metric": "success rate",
+                "task": "Pick and place",
+                "benchmark": "LIBERO",
+                "suite": "LIBERO-Long",
+                "embodiment": "Franka Panda",
+                "trials_reported": False,
+                "quote": RESULT_QUOTE,
+                "page": 1,
+            }
+        ],
+    }
+
+    model, _ = scripted(response)
+    agent = ingest.make_agent(model)
+
+    # Step 4: Run the complete ingestion pipeline.
+    done = ingest.ingest(
+        ctx,
+        paper,
+        agent,
+        context=32768,
+    )
+
+    # Step 5: Verify all five tables received rows.
+    expected_tables = {
+        "papers",
+        "models",
+        "datasets",
+        "trained_on",
+        "results",
+    }
+
+    written_tables = {
+        row.split("/", 1)[0] for row in done.rows
+    }
+
+    assert written_tables == expected_tables
+    assert len(done.rows) == 5
+    assert len(done.facts) == 4
+
+    # Step 6: Verify the saved paper title.
+    saved_title = ctx.lake.con.execute(
+        "SELECT title FROM papers"
+    ).fetchone()
+
+    assert saved_title == (title,)
+
+    # Step 7: Confirm the stored rows pass validation.
+    assert done.checked.errors == [], [
+        (p.rule, p.message) for p in done.checked.errors
+    ]
+
+    assert done.checked.warnings == [], [
+        (p.rule, p.message) for p in done.checked.warnings
+    ]
+
+
+def test_rejects_incorrect_result_value(ctx, paper):
+    registered = ingest.register(ctx, paper)
+
+    fact = ingest.ResultFact(
+        model="OpenVLA",
+        value=99.9,
+        metric="success rate",
+        quote=RESULT_QUOTE,
+        page=1,
+    )
+
+    with pytest.raises(ValueError, match="99.9"):
+        ingest.write_rows(ctx, registered, [fact])
+
+
+
+def test_invalid_result_triggers_model_retry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fpdf import FPDF
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from kdb_tools.agent import Chunk
+    from kdb_tools.tools import KdbTools
+    from kdbagent.ingest import make_agent
+
+    # Create a small PDF containing the correct value.
+    quote = "OpenVLA achieved 80.0 percent success."
+    pdf_path = tmp_path / "test_paper.pdf"
+
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=12)
+    pdf.cell(0, 10, quote)
+    pdf.output(str(pdf_path))
+
+    # Simulate finding only the correct numerical value.
+    def fake_find_value(self, document, page, value):
+        boxes = [(0, 0, 100, 20)] if value == "80.0" else []
+        return SimpleNamespace(boxes=boxes)
+
+    monkeypatch.setattr(KdbTools, "find_value", fake_find_value)
+
+    calls = []
+
+    def respond(messages, info):
+        calls.append(1)
+
+        if len(calls) == 1:
+            value = 99.9  # Incorrect result
+        else:
+            # Confirm the model received the validation error.
+            assert any(
+                "These numerical results could not be verified" in str(msg)
+                for msg in messages
+            )
+            value = 80.0  # Corrected result
+
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    info.output_tools[0].name,
+                    {
+                        "results": [{
+                            "model": "OpenVLA",
+                            "value": value,
+                            "metric": "success rate",
+                            "quote": quote,
+                            "page": 1,
+                        }]
+                    },
+                )
+            ]
+        )
+
+    agent = make_agent(FunctionModel(respond), root=tmp_path)
+
+    result = agent.run_sync(
+        "Extract the success rate.",
+        deps=Chunk(pdf_path, [1]),
+    )
+
+    assert len(calls) == 2
+    assert result.output.results[0].value == 80.0
+
+
+def test_oversized_prompt_rejected_before_model(tmp_path):
+    from fpdf import FPDF
+    from pydantic_ai.models.function import FunctionModel
+    from kdb_tools import guard
+    from kdbagent import ingest
+
+    # Create a small valid PDF.
+    pdf_path = tmp_path / "test_paper.pdf"
+
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=12)
+    pdf.cell(0, 10, "Test paper")
+    pdf.output(str(pdf_path))
+
+    calls = []
+
+    def respond(messages, info):
+        calls.append(1)
+        raise AssertionError("The model should not be called")
+
+    agent = ingest.make_agent(FunctionModel(respond))
+
+    # Deliberately provide too little context for this request.
+    with pytest.raises(guard.PromptTooLong):
+        ingest.extract(
+            agent,
+            pdf_path,
+            [1],
+            "Extract information from this paper.",
+            context=8193,
+        )
+
+    # Verify the request was blocked before reaching the model.
+    assert len(calls) == 0
+
+
+def test_prompt_guard_runs_again_after_retry(tmp_path, monkeypatch):
+    from fpdf import FPDF
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from kdb_tools import guard
+    from kdbagent import ingest
+
+    pdf_path = tmp_path / "test_paper.pdf"
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=12)
+    pdf.cell(0, 10, "OpenVLA is a robot model.")
+    pdf.output(str(pdf_path))
+
+    model_calls = []
+    guard_calls = []
+    original_check = guard.check
+
+    def check_size(text, context):
+        guard_calls.append(1)
+
+        # Simulate an oversized request after validation feedback.
+        if len(guard_calls) == 2:
+            raise guard.PromptTooLong("Retry request exceeds context")
+
+        return original_check(text, context)
+
+    monkeypatch.setattr(ingest.guard, "check", check_size)
+
+    def respond(messages, info):
+        model_calls.append(1)
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    info.output_tools[0].name,
+                    {
+                        "facts": [{
+                            "entity": "OpenVLA",
+                            "kind": "model",
+                            "sentence": "Incorrect evidence",
+                            "quote": "This quote does not exist.",
+                            "page": 1,
+                        }]
+                    },
+                )
+            ]
+        )
+
+    agent = ingest.make_agent(FunctionModel(respond))
+
+    with pytest.raises(guard.PromptTooLong):
+        ingest.extract(agent, pdf_path, [1], "Extract facts.")
+
+    assert len(guard_calls) == 2
+    assert len(model_calls) == 1
