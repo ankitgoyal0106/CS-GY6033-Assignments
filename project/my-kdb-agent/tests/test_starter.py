@@ -50,7 +50,9 @@ def scripted(*outputs):
 
     def respond(messages, info: AgentInfo) -> ModelResponse:
         seen.extend(p.content for m in messages for p in m.parts if isinstance(p, RetryPromptPart))
-        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, outputs[min(respond.calls, len(outputs) - 1)])])
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, outputs[min(respond.calls, len(outputs) - 1)])]
+        )
 
     respond.calls = 0
 
@@ -115,6 +117,7 @@ def action_count(project):
 
 # --- the model server ---
 
+
 def test_config_names_any_openai_compatible_server(tmp_path):
     (tmp_path / "kdb.toml").write_text('base_url = "http://localhost:8000/v1"\nmodel = "qwen3-32b"\ncontext = 32768\n')
     cfg = config.load(tmp_path / "kdb.toml")
@@ -129,8 +132,10 @@ def test_the_guard_refuses_a_prompt_the_server_would_cut():
 
 
 def test_openrouter_takes_its_key_from_the_environment(tmp_path, monkeypatch):
-    (tmp_path / "kdb.toml").write_text('base_url = "https://openrouter.ai/api/v1"\nmodel = "qwen/qwen3-32b:free"\n'
-                                       'api_key_env = "OPENROUTER_API_KEY"\n')
+    (tmp_path / "kdb.toml").write_text(
+        'base_url = "https://openrouter.ai/api/v1"\nmodel = "qwen/qwen3-32b:free"\n'
+        'api_key_env = "OPENROUTER_API_KEY"\n'
+    )
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
     cfg = config.load(tmp_path / "kdb.toml")
     assert cfg.api_key == "sk-or-test" and config.model_from(cfg).model_name == "qwen/qwen3-32b:free"
@@ -140,17 +145,23 @@ def test_openrouter_takes_its_key_from_the_environment(tmp_path, monkeypatch):
 
 
 def test_a_key_written_into_the_config_file_is_refused(tmp_path):
-    (tmp_path / "kdb.toml").write_text('base_url = "https://openrouter.ai/api/v1"\nmodel = "x"\napi_key = "sk-or-secret"\n')
+    (tmp_path / "kdb.toml").write_text(
+        'base_url = "https://openrouter.ai/api/v1"\nmodel = "x"\napi_key = "sk-or-secret"\n'
+    )
     with pytest.raises(config.ConfigError, match="api_key_env"):
         config.load(tmp_path / "kdb.toml")
 
 
 def test_reasoning_effort_reaches_both_agents(tmp_path):
-    (tmp_path / "kdb.toml").write_text('base_url = "http://localhost:11434/v1"\nmodel = "gemma4:31b-it-qat"\nreasoning_effort = "none"\n')
+    (tmp_path / "kdb.toml").write_text(
+        'base_url = "http://localhost:11434/v1"\nmodel = "gemma4:31b-it-qat"\nreasoning_effort = "none"\n'
+    )
     cfg = config.load(tmp_path / "kdb.toml")
     assert config.settings_from(cfg) == {"openai_reasoning_effort": "none"}
     model = scripted({"facts": []})[0]
-    assert ask.make_agent(model, settings=config.settings_from(cfg)).model_settings == {"openai_reasoning_effort": "none"}
+    assert ask.make_agent(model, settings=config.settings_from(cfg)).model_settings == {
+        "openai_reasoning_effort": "none"
+    }
 
     settings = ingest.make_agent(
         model,
@@ -161,7 +172,6 @@ def test_reasoning_effort_reaches_both_agents(tmp_path):
     assert settings["max_tokens"] == 8192
 
 
-
 def test_without_reasoning_effort_nothing_is_sent(tmp_path):
     (tmp_path / "kdb.toml").write_text('base_url = "http://localhost:11434/v1"\nmodel = "m"\n')
     assert config.settings_from(config.load(tmp_path / "kdb.toml")) == {}
@@ -169,17 +179,25 @@ def test_without_reasoning_effort_nothing_is_sent(tmp_path):
 
 # --- lake init ---
 
+
 def test_lake_init_leaves_a_lake_you_can_use_at_once(initialized):
     assert config.load(initialized / "kdb.toml").model  # the model settings are still there
     cfg = load_config(initialized / "kdb.toml")
     assert cfg.team == TEAM and cfg.iri_base == f"https://data.aegean.ai/vla/{TEAM}/"
     assert not cfg.data_path.startswith("s3://") and cfg.catalog == initialized / "lake" / "catalog.ducklake"
-    assert 'catalog = "lake/catalog.ducklake"' in (initialized / "kdb.toml").read_text()  # relative: the folder can move
+    assert (
+        'catalog = "lake/catalog.ducklake"' in (initialized / "kdb.toml").read_text()
+    )  # relative: the folder can move
     assert (initialized / "compose.yml").read_text() == COMPOSE.read_text()
     lake = Lake.open(cfg)
     try:
-        tables = {t for (t,) in lake.con.execute("SELECT table_name FROM information_schema.tables "
-                                                 "WHERE table_catalog = 'lake' AND table_schema = 'main'").fetchall()}
+        tables = {
+            t
+            for (t,) in lake.con.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_catalog = 'lake' AND table_schema = 'main'"
+            ).fetchall()
+        }
         report = V.validate(initialized / "kdb", lake=lake)
     finally:
         lake.close()
@@ -204,10 +222,13 @@ def test_lake_init_seeds_the_vla_classes_active_and_only_a_person_changes_them(i
     person = KL.open_context(initialized / "kdb.toml", initialized / "kdb")
     try:
         mine = KdbTools(person.root, [], person)
-        assert {c["iri"]: c["status"] for c in mine.list_classes()
-                if c["iri"] in physical_ai_kdb.bindings()} == dict.fromkeys(physical_ai_kdb.bindings(), "active")
+        assert {
+            c["iri"]: c["status"] for c in mine.list_classes() if c["iri"] in physical_ai_kdb.bindings()
+        } == dict.fromkeys(physical_ai_kdb.bindings(), "active")
         binding = physical_ai_kdb.bindings()[MODEL]
-        wider = dict(binding, columns=dict(binding["columns"], notes="https://kdb.aegean.ai/core/properties/description"))
+        wider = dict(
+            binding, columns=dict(binding["columns"], notes="https://kdb.aegean.ai/core/properties/description")
+        )
         agent = KdbTools(person.root, [], dataclasses.replace(person, model="scripted"))
         with pytest.raises(Failed) as e:
             agent.submit("BindTable", {"class_iri": MODEL, "binding": wider})
@@ -224,7 +245,9 @@ def test_rerunning_lake_init_keeps_a_binding_a_person_extended(initialized):
     person = KL.open_context(initialized / "kdb.toml", initialized / "kdb")
     try:
         binding = physical_ai_kdb.bindings()[MODEL]
-        wider = dict(binding, columns=dict(binding["columns"], notes="https://kdb.aegean.ai/core/properties/description"))
+        wider = dict(
+            binding, columns=dict(binding["columns"], notes="https://kdb.aegean.ai/core/properties/description")
+        )
         KdbTools(person.root, [], person).submit("BindTable", {"class_iri": MODEL, "binding": wider})
     finally:
         person.lake.close()
@@ -262,8 +285,15 @@ def test_commands_need_a_lake_first(project, capsys):
 
 # --- ingest ---
 
+
 def test_the_ingest_agent_sends_back_a_quote_that_is_not_on_the_page(paper):
-    good = {"entity": "OpenVLA", "kind": "model", "sentence": "OpenVLA was trained on 970k episodes.", "quote": QUOTE, "page": 1}
+    good = {
+        "entity": "OpenVLA",
+        "kind": "model",
+        "sentence": "OpenVLA was trained on 970k episodes.",
+        "quote": QUOTE,
+        "page": 1,
+    }
     bad = dict(good, quote="OpenVLA is trained on one million episodes.")
     model, seen = scripted({"facts": [good, bad]}, {"facts": [good]})
     out = ingest.extract(ingest.make_agent(model), paper, [1], "PAPER text")
@@ -277,9 +307,13 @@ def test_the_ingest_agent_can_look_quotes_up_itself(paper):
     assert {"find_quote", "find_value", "find_cell", "check_pages"} <= names
 
 
-FACT = {"entity": "OpenVLA", "kind": "model", "sentence": "OpenVLA reaches 53.7% on LIBERO-Long.", "quote": RESULT_QUOTE,
-        "page": 1}
-
+FACT = {
+    "entity": "OpenVLA",
+    "kind": "model",
+    "sentence": "OpenVLA reaches 53.7% on LIBERO-Long.",
+    "quote": RESULT_QUOTE,
+    "page": 1,
+}
 
 
 def test_ingest_registers_paper_and_writes_model(ctx, paper):
@@ -307,14 +341,24 @@ def test_ingest_registers_paper_and_writes_model(ctx, paper):
     assert done.checked.errors == []
 
 
-
 def seed_robotics_terms(ctx):
     """What okf-seed does with the papers of the library, here for four terms of this test's paper."""
-    spec = {"domain": "robotics", "base_iri": ROBOTICS, "title": "Robotics", "description": "Test terms.",
-            "papers": {"kim": "2406.09246"},
-            "terms": [{"slug": slug, "kind": kind, "pref_label": label,
-                       "scope": [{"text": f"{label} is a term.", "quote": {"paper": "kim", "page": 1, "text": quote}}]}
-                      for (kind, slug, label), quote in TERM_QUOTES.items()]}
+    spec = {
+        "domain": "robotics",
+        "base_iri": ROBOTICS,
+        "title": "Robotics",
+        "description": "Test terms.",
+        "papers": {"kim": "2406.09246"},
+        "terms": [
+            {
+                "slug": slug,
+                "kind": kind,
+                "pref_label": label,
+                "scope": [{"text": f"{label} is a term.", "quote": {"paper": "kim", "page": 1, "text": quote}}],
+            }
+            for (kind, slug, label), quote in TERM_QUOTES.items()
+        ],
+    }
     report = Report("test", extra={"written": [], "terms": 0, "types": 0})
     seed_action(ctx, "robotics", spec, report)
     assert report.findings == []
@@ -324,18 +368,30 @@ def write_rows(ctx, paper, facts):
     """A student's write_rows, cut down to one Result row: highlight, register the copy, dry run, submit."""
     fact = facts[0]
     match = KdbTools(ctx.root).find_quote(paper.arxiv_id, fact.page, fact.quote)
-    bbox = [min(b[0] for b in match.boxes), min(b[1] for b in match.boxes),
-            max(b[2] for b in match.boxes), max(b[3] for b in match.boxes)]
+    bbox = [
+        min(b[0] for b in match.boxes),
+        min(b[1] for b in match.boxes),
+        max(b[2] for b in match.boxes),
+        max(b[3] for b in match.boxes),
+    ]
     marked = ctx.root / "annotated" / paper.pdf.name
     assert highlight(paper.pdf, marked, [(fact.page, fact.quote, "result-1", bbox)]) == [True]
-    RegisterMedia().submit(ctx, {"path": f"annotated/{paper.pdf.name}", "origin": "highlights by kdb ingest",
-                                 "annotates": paper.sha256})
+    RegisterMedia().submit(
+        ctx, {"path": f"annotated/{paper.pdf.name}", "origin": "highlights by kdb ingest", "annotates": paper.sha256}
+    )
     iri = ctx.iri_base + "results/openvla-libero-long"
-    row = {"iri": iri, "title": "OpenVLA on LIBERO-Long", "task": ROBOTICS + "tasks/pick-and-place",
-           "benchmark": ROBOTICS + "benchmarks/libero", "suite": ROBOTICS + "benchmarks/libero-long",
-           "embodiment": ROBOTICS + "embodiments/franka-panda", "trials_reported": False, "value": 53.7,
-           "metric": "success rate",
-           "evidence": [{"sha256": paper.sha256, "page": fact.page, "bbox": bbox, "quote": fact.quote}]}
+    row = {
+        "iri": iri,
+        "title": "OpenVLA on LIBERO-Long",
+        "task": ROBOTICS + "tasks/pick-and-place",
+        "benchmark": ROBOTICS + "benchmarks/libero",
+        "suite": ROBOTICS + "benchmarks/libero-long",
+        "embodiment": ROBOTICS + "embodiments/franka-panda",
+        "trials_reported": False,
+        "value": 53.7,
+        "metric": "success rate",
+        "evidence": [{"sha256": paper.sha256, "page": fact.page, "bbox": bbox, "quote": fact.quote}],
+    }
     params = {"class_iri": RESULT, "rows": [row]}
     plan = UpsertObjects().dry_run(ctx, params)
     assert [r.op for r in plan.row_edits] == ["insert"]
@@ -367,11 +423,12 @@ def test_ingest_then_the_checks_then_export_and_restore(ctx, paper, initialized,
     try:
         assert lake.con.execute("SELECT value FROM results").fetchall() == [(53.7,)]
         assert lake.con.execute("SELECT count(*) FROM kdb.media").fetchone()[0] == 2
-        assert all(store_for(cfg).exists(k) for (k,) in lake.con.execute("SELECT object_key FROM kdb.media").fetchall())
+        assert all(
+            store_for(cfg).exists(k) for (k,) in lake.con.execute("SELECT object_key FROM kdb.media").fetchall()
+        )
     finally:
         lake.close()
     ctx.lake = Lake.open(load_config(initialized / "kdb.toml"))  # for the fixture to close
-
 
 
 def test_kdb_ingest_cli_succeeds(initialized, paper, monkeypatch, capsys):
@@ -390,8 +447,8 @@ def test_kdb_ingest_cli_succeeds(initialized, paper, monkeypatch, capsys):
     assert "1 rows written" in output
 
 
-
 # --- ask ---
+
 
 def test_the_ask_agent_reads_rows_not_pages():
     agent = ask.make_agent(scripted({"answerable": False})[0])
@@ -403,12 +460,25 @@ def test_the_ask_agent_sends_back_evidence_that_is_not_on_the_row(ctx, paper):
     RegisterMedia().submit(ctx, {"path": "papers/2406.09246.pdf", "origin": "https://arxiv.org/abs/2406.09246"})
     sha = M.sha256_of(paper.read_bytes())
     iri = ctx.iri_base + "models/openvla"
-    UpsertObjects().submit(ctx, {"class_iri": MODEL, "rows": [{"iri": iri, "title": "OpenVLA", "evidence": [
-        {"sha256": sha, "page": 1, "bbox": [72, 680, 300, 694], "quote": QUOTE}]}]})
+    UpsertObjects().submit(
+        ctx,
+        {
+            "class_iri": MODEL,
+            "rows": [
+                {
+                    "iri": iri,
+                    "title": "OpenVLA",
+                    "evidence": [{"sha256": sha, "page": 1, "bbox": [72, 680, 300, 694], "quote": QUOTE}],
+                }
+            ],
+        },
+    )
     claim = {"text": "OpenVLA was trained on 970k episodes.", "object": iri, "evidence": [0]}
-    model, seen = scripted({"answerable": True, "claims": [dict(claim, evidence=[3])]},
-                           {"answerable": True, "claims": [dict(claim, object=ctx.iri_base + "models/made-up")]},
-                           {"answerable": True, "claims": [claim]})
+    model, seen = scripted(
+        {"answerable": True, "claims": [dict(claim, evidence=[3])]},
+        {"answerable": True, "claims": [dict(claim, object=ctx.iri_base + "models/made-up")]},
+        {"answerable": True, "claims": [claim]},
+    )
     answer = ask.answer(ask.make_agent(model, retries=3), ctx, "What was OpenVLA trained on?")
     assert answer.claims[0].evidence == [0]
     assert any("evidence[3]" in str(s) for s in seen) and any("made-up" in str(s) for s in seen)
@@ -434,8 +504,9 @@ def test_a_model_run_that_fails_is_a_clear_message(initialized, monkeypatch, cap
 
     monkeypatch.setattr(ask, "answer", fails)
     assert kdb(initialized, "ask", "What is OpenVLA?") == 1
-    assert capsys.readouterr().err == ("kdb ask: the model run failed: Exceeded maximum retries (1) for output "
-                                       "validation\n")
+    assert capsys.readouterr().err == (
+        "kdb ask: the model run failed: Exceeded maximum retries (1) for output validation\n"
+    )
 
 
 def test_locate_evidence_valid_quote(ctx, paper):
@@ -485,9 +556,7 @@ def test_annotate_facts_valid_quote(ctx, paper):
     fact = ingest.Fact(**FACT)
 
     # Count registered media before annotation.
-    before = ctx.lake.con.execute(
-        "SELECT COUNT(*) FROM kdb.media"
-    ).fetchone()[0]
+    before = ctx.lake.con.execute("SELECT COUNT(*) FROM kdb.media").fetchone()[0]
 
     # Create the annotated PDF.
     evidence = ingest.annotate_facts(ctx, registered, [fact])
@@ -506,9 +575,7 @@ def test_annotate_facts_valid_quote(ctx, paper):
     assert row is not None
     assert row["origin"] == "highlights by kdb ingest"
 
-    after = ctx.lake.con.execute(
-        "SELECT COUNT(*) FROM kdb.media"
-    ).fetchone()[0]
+    after = ctx.lake.con.execute("SELECT COUNT(*) FROM kdb.media").fetchone()[0]
 
     assert after == before + 1
 
@@ -684,7 +751,6 @@ def test_write_rows_multiple_model_facts(ctx, paper):
     assert checked.warnings == []
 
 
-
 def test_write_rows_preserves_existing_evidence(ctx, paper):
     registered = ingest.register(ctx, paper)
 
@@ -718,6 +784,7 @@ def test_write_rows_preserves_existing_evidence(ctx, paper):
     assert saved is not None
 
     import json
+
     evidence = json.loads(saved[0]) if isinstance(saved[0], str) else saved[0]
 
     # Both original and new evidence must remain.
@@ -726,8 +793,6 @@ def test_write_rows_preserves_existing_evidence(ctx, paper):
     assert QUOTE in quotes
     assert RESULT_QUOTE in quotes
     assert len(evidence) == 2
-
-
 
 
 def test_annotate_facts_preserves_previous_highlights(ctx, paper):
@@ -765,14 +830,9 @@ def test_annotate_facts_preserves_previous_highlights(ctx, paper):
         # Keep the page object alive while reading annotations.
         page = doc[0]
 
-        highlight_count = sum(
-            1
-            for ann in (page.annots() or [])
-            if ann.type[1] == "Highlight"
-        )
+        highlight_count = sum(1 for ann in (page.annots() or []) if ann.type[1] == "Highlight")
 
         assert highlight_count >= 2
-
 
 
 def test_structured_extraction_schema():
@@ -854,7 +914,6 @@ def test_collect_chunk_facts(paper):
     assert collected.paper_title == "OpenVLA: An Open-Source Vision-Language-Action Model"
 
 
-
 def test_annotate_model_fact(ctx, paper):
     registered = ingest.register(ctx, paper)
 
@@ -866,9 +925,7 @@ def test_annotate_model_fact(ctx, paper):
     )
 
     # Verify and annotate the evidence.
-    evidence = ingest.annotate_facts(
-        ctx, registered, [fact]
-    )
+    evidence = ingest.annotate_facts(ctx, registered, [fact])
 
     assert len(evidence) == 1
     assert evidence[0]["quote"] == QUOTE
@@ -918,9 +975,7 @@ def test_write_rows_training(ctx, paper):
     path = paper.parent / "synthetic-training-test.pdf"
     pdf.output(str(path))
 
-    registered = ingest.register(
-        ctx, path, origin="synthetic-test"
-    )
+    registered = ingest.register(ctx, path, origin="synthetic-test")
 
     fact = ingest.TrainingFact(
         model="OpenVLA",
@@ -931,16 +986,12 @@ def test_write_rows_training(ctx, paper):
 
     rows = ingest.write_rows(ctx, registered, [fact])
 
-    iri = (
-        ctx.iri_base
-        + "trained_on/openvla--open-x-embodiment--unspecified"
-    )
+    iri = ctx.iri_base + "trained_on/openvla--open-x-embodiment--unspecified"
 
     assert rows == [f"trained_on/{iri}"]
 
     saved = ctx.lake.con.execute(
-        "SELECT model, dataset, evidence "
-        "FROM trained_on WHERE iri = ?",
+        "SELECT model, dataset, evidence FROM trained_on WHERE iri = ?",
         [iri],
     ).fetchone()
 
@@ -967,17 +1018,13 @@ def test_write_rows_result(ctx, paper):
         page=1,
     )
 
-    rows = ingest.write_rows(
-        ctx, registered, [model_fact, result_fact]
-    )
+    rows = ingest.write_rows(ctx, registered, [model_fact, result_fact])
 
     assert len(rows) == 2
     assert any(row.startswith("models/") for row in rows)
     assert any(row.startswith("results/") for row in rows)
 
-    saved = ctx.lake.con.execute(
-        "SELECT model, value, metric, evidence FROM results"
-    ).fetchone()
+    saved = ctx.lake.con.execute("SELECT model, value, metric, evidence FROM results").fetchone()
 
     assert saved is not None
     assert saved[0] == ctx.iri_base + "models/openvla"
@@ -1030,14 +1077,11 @@ def test_ingest_structured_result(ctx, paper):
     assert any(row.startswith("models/") for row in done.rows)
     assert any(row.startswith("results/") for row in done.rows)
 
-    saved = ctx.lake.con.execute(
-        "SELECT value, metric FROM results"
-    ).fetchone()
+    saved = ctx.lake.con.execute("SELECT value, metric FROM results").fetchone()
 
     assert saved == (53.7, "success rate")
     assert done.checked.errors == []
     assert done.checked.warnings == []
-
 
 
 def test_write_rows_structured_dataset(ctx, paper):
@@ -1083,17 +1127,14 @@ def test_write_rows_structured_dataset(ctx, paper):
 
     # Step 5: Verify the stored data.
     saved = ctx.lake.con.execute(
-        "SELECT title, collection, evidence "
-        "FROM datasets WHERE iri = ?",
+        "SELECT title, collection, evidence FROM datasets WHERE iri = ?",
         [iri],
     ).fetchone()
 
     assert saved is not None
     assert saved[0] == "Open X-Embodiment"
 
-    expected_collection_iri = (
-        "https://kdb.aegean.ai/vla-datasets/collection/teleoperation"
-    )
+    expected_collection_iri = "https://kdb.aegean.ai/vla-datasets/collection/teleoperation"
 
     assert expected_collection_iri in str(saved[1])
     assert saved[2]
@@ -1101,24 +1142,16 @@ def test_write_rows_structured_dataset(ctx, paper):
     # Step 6: Validate the dataset against the ontology.
     checked = ingest.check(ctx, rows)
 
-    assert checked.errors == [], [
-        (p.rule, p.message) for p in checked.errors
-    ]
+    assert checked.errors == [], [(p.rule, p.message) for p in checked.errors]
 
-    assert checked.warnings == [], [
-        (p.rule, p.message) for p in checked.warnings
-    ]
+    assert checked.warnings == [], [(p.rule, p.message) for p in checked.warnings]
 
 
 def test_ingest_all_five_tables(ctx, paper):
     title = "Synthetic VLA Research Study"
 
-    dataset_quote = (
-        "The Test Robot Dataset was collected through teleoperation."
-    )
-    training_quote = (
-        "OpenVLA was pretrained on the Test Robot Dataset."
-    )
+    dataset_quote = "The Test Robot Dataset was collected through teleoperation."
+    training_quote = "OpenVLA was pretrained on the Test Robot Dataset."
 
     # Step 1: Create a synthetic research paper.
     pdf = FPDF(unit="pt", format="letter")
@@ -1153,7 +1186,6 @@ def test_ingest_all_five_tables(ctx, paper):
     # Step 3: Simulate AI extraction for all five tables.
     response = {
         "paper_title": title,
-
         "models": [
             {
                 "name": "OpenVLA",
@@ -1161,7 +1193,6 @@ def test_ingest_all_five_tables(ctx, paper):
                 "page": 1,
             }
         ],
-
         "datasets": [
             {
                 "name": "Test Robot Dataset",
@@ -1170,7 +1201,6 @@ def test_ingest_all_five_tables(ctx, paper):
                 "page": 1,
             }
         ],
-
         "training": [
             {
                 "model": "OpenVLA",
@@ -1180,7 +1210,6 @@ def test_ingest_all_five_tables(ctx, paper):
                 "page": 1,
             }
         ],
-
         "results": [
             {
                 "model": "OpenVLA",
@@ -1217,29 +1246,21 @@ def test_ingest_all_five_tables(ctx, paper):
         "results",
     }
 
-    written_tables = {
-        row.split("/", 1)[0] for row in done.rows
-    }
+    written_tables = {row.split("/", 1)[0] for row in done.rows}
 
     assert written_tables == expected_tables
     assert len(done.rows) == 5
     assert len(done.facts) == 4
 
     # Step 6: Verify the saved paper title.
-    saved_title = ctx.lake.con.execute(
-        "SELECT title FROM papers"
-    ).fetchone()
+    saved_title = ctx.lake.con.execute("SELECT title FROM papers").fetchone()
 
     assert saved_title == (title,)
 
     # Step 7: Confirm the stored rows pass validation.
-    assert done.checked.errors == [], [
-        (p.rule, p.message) for p in done.checked.errors
-    ]
+    assert done.checked.errors == [], [(p.rule, p.message) for p in done.checked.errors]
 
-    assert done.checked.warnings == [], [
-        (p.rule, p.message) for p in done.checked.warnings
-    ]
+    assert done.checked.warnings == [], [(p.rule, p.message) for p in done.checked.warnings]
 
 
 def test_rejects_incorrect_result_value(ctx, paper):
@@ -1255,7 +1276,6 @@ def test_rejects_incorrect_result_value(ctx, paper):
 
     with pytest.raises(ValueError, match="99.9"):
         ingest.write_rows(ctx, registered, [fact])
-
 
 
 def test_invalid_result_triggers_model_retry(tmp_path, monkeypatch):
@@ -1293,10 +1313,7 @@ def test_invalid_result_triggers_model_retry(tmp_path, monkeypatch):
             value = 99.9  # Incorrect result
         else:
             # Confirm the model received the validation error.
-            assert any(
-                "These numerical results could not be verified" in str(msg)
-                for msg in messages
-            )
+            assert any("These numerical results could not be verified" in str(msg) for msg in messages)
             value = 80.0  # Corrected result
 
         return ModelResponse(
@@ -1304,13 +1321,15 @@ def test_invalid_result_triggers_model_retry(tmp_path, monkeypatch):
                 ToolCallPart(
                     info.output_tools[0].name,
                     {
-                        "results": [{
-                            "model": "OpenVLA",
-                            "value": value,
-                            "metric": "success rate",
-                            "quote": quote,
-                            "page": 1,
-                        }]
+                        "results": [
+                            {
+                                "model": "OpenVLA",
+                                "value": value,
+                                "metric": "success rate",
+                                "quote": quote,
+                                "page": 1,
+                            }
+                        ]
                     },
                 )
             ]
@@ -1400,13 +1419,15 @@ def test_prompt_guard_runs_again_after_retry(tmp_path, monkeypatch):
                 ToolCallPart(
                     info.output_tools[0].name,
                     {
-                        "facts": [{
-                            "entity": "OpenVLA",
-                            "kind": "model",
-                            "sentence": "Incorrect evidence",
-                            "quote": "This quote does not exist.",
-                            "page": 1,
-                        }]
+                        "facts": [
+                            {
+                                "entity": "OpenVLA",
+                                "kind": "model",
+                                "sentence": "Incorrect evidence",
+                                "quote": "This quote does not exist.",
+                                "page": 1,
+                            }
+                        ]
                     },
                 )
             ]

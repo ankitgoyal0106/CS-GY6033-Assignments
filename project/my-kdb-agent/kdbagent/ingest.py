@@ -32,11 +32,13 @@ import hashlib
 from pydantic_ai import ModelRetry
 from pydantic_ai.capabilities import Hooks
 
+
 class Fact(Quote):
-    entity: str = Field(description="the model, dataset or benchmark the sentence is about, named as the paper names it")
+    entity: str = Field(
+        description="the model, dataset or benchmark the sentence is about, named as the paper names it"
+    )
     kind: Literal["model", "dataset", "benchmark"]
     sentence: str = Field(description="one sentence in your own words that the quote supports")
-
 
 
 class ModelFact(Quote):
@@ -90,8 +92,6 @@ class ChunkFacts(BaseModel):
     )
 
 
-
-
 INSTRUCTIONS = """
 You are extracting evidence-grounded information from research papers
 about vision-language-action (VLA) robot models.
@@ -129,7 +129,7 @@ EVIDENCE RULES:
 - Do not confuse training datasets with evaluation benchmarks.
 - Return empty lists when a category has no supported information.
 """
- # yours to improve
+# yours to improve
 
 
 @dataclass
@@ -175,16 +175,12 @@ def make_agent(model, root: Path | None = None, settings: dict | None = None) ->
                 )
 
                 if not match.boxes:
-                    problems.append(
-                        f"{fact.model}: value {value} was not found "
-                        f"on PDF page {fact.page}."
-                    )
+                    problems.append(f"{fact.model}: value {value} was not found on PDF page {fact.page}.")
 
             if problems:
                 raise ModelRetry(
                     "These numerical results could not be verified. "
-                    "Correct them or remove them:\n"
-                    + "\n".join(problems)
+                    "Correct them or remove them:\n" + "\n".join(problems)
                 )
 
             return out
@@ -192,7 +188,13 @@ def make_agent(model, root: Path | None = None, settings: dict | None = None) ->
     return agent
 
 
-def extract(agent: Agent[Chunk, ChunkFacts], pdf: Path, pages: list[int], prompt: str, context: int = 32768,) -> ChunkFacts:
+def extract(
+    agent: Agent[Chunk, ChunkFacts],
+    pdf: Path,
+    pages: list[int],
+    prompt: str,
+    context: int = 32768,
+) -> ChunkFacts:
     hooks = Hooks()
 
     @hooks.on.before_model_request
@@ -201,10 +203,7 @@ def extract(agent: Agent[Chunk, ChunkFacts], pdf: Path, pages: list[int], prompt
         output_limit = int(settings.get("max_tokens", 8192))
 
         # Include conversation history, instructions, and tool schemas.
-        request_text = (
-            repr(request_context.messages)
-            + repr(request_context.model_request_parameters)
-        )
+        request_text = repr(request_context.messages) + repr(request_context.model_request_parameters)
 
         guard.check(request_text, context - output_limit)
         return request_context
@@ -253,8 +252,9 @@ def collect_chunk_facts(
     return collected
 
 
-
-def ingest(ctx: Context, pdf: Path, agent: Agent, context: int, pages_per_chunk: int = 3, origin: str | None = None) -> Ingested:
+def ingest(
+    ctx: Context, pdf: Path, agent: Agent, context: int, pages_per_chunk: int = 3, origin: str | None = None
+) -> Ingested:
     """Extract structured facts and write supported rows."""
 
     paper = register(ctx, pdf, origin)
@@ -280,9 +280,7 @@ def ingest(ctx: Context, pdf: Path, agent: Agent, context: int, pages_per_chunk:
     rows = []
 
     if extracted.paper_title:
-        rows.append(
-            write_paper_row(ctx, paper, extracted.paper_title)
-        )
+        rows.append(write_paper_row(ctx, paper, extracted.paper_title))
 
     # Save models, datasets, training relationships, and results.
     rows.extend(write_rows(ctx, paper, facts))
@@ -293,7 +291,6 @@ def ingest(ctx: Context, pdf: Path, agent: Agent, context: int, pages_per_chunk:
         rows,
         check(ctx, rows),
     )
-
 
 
 def check(ctx: Context, rows: list[str]) -> Checked:
@@ -314,9 +311,7 @@ def locate_evidence(ctx: Context, paper: Paper, fact: Quote) -> dict:
     )
 
     if not match.boxes:
-        raise ValueError(
-            f"Quote not found on page {fact.page}: {fact.quote}"
-        )
+        raise ValueError(f"Quote not found on page {fact.page}: {fact.quote}")
 
     # Combine the matching text boxes into one bounding box.
     bbox = [
@@ -451,9 +446,7 @@ def resolve_ontology_iri(
         if any(label.casefold() == target for label in labels):
             return fields["iri"]
 
-    raise ValueError(
-        f"Unknown ontology term '{name}' in {folder}"
-    )
+    raise ValueError(f"Unknown ontology term '{name}' in {folder}")
 
 
 def save_rows(
@@ -478,7 +471,6 @@ def save_rows(
 
     # Preserve existing evidence and dataset collection methods.
     for iri, row in rows.items():
-
         if table == "datasets":
             existing = ctx.lake.con.execute(
                 "SELECT evidence, collection FROM datasets WHERE iri = ?",
@@ -528,9 +520,7 @@ def save_rows(
 def make_iri(ctx: Context, table: str, name: str) -> str:
     """Create a consistent IRI for a model or dataset."""
 
-    slug = re.sub(
-        r"[^a-z0-9]+", "-", name.strip().lower()
-    ).strip("-")
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
 
     if not slug:
         raise ValueError("Entity name cannot be empty")
@@ -547,10 +537,7 @@ def build_model_rows(
     models = {}
 
     for fact, ev in facts:
-        name = (
-            fact.name if isinstance(fact, ModelFact)
-            else fact.entity
-        ).strip()
+        name = (fact.name if isinstance(fact, ModelFact) else fact.entity).strip()
 
         iri = make_iri(ctx, "models", name)
 
@@ -565,7 +552,6 @@ def build_model_rows(
             models[iri]["evidence"].append(ev)
 
     return models
-
 
 
 def build_dataset_rows(
@@ -625,9 +611,7 @@ def build_training_rows(
         if fact.role:
             for folder in ("datasets/roles", "vla-datasets/roles"):
                 try:
-                    role = resolve_ontology_iri(
-                        ctx.root / "ontology", folder, fact.role
-                    )
+                    role = resolve_ontology_iri(ctx.root / "ontology", folder, fact.role)
                     break
                 except ValueError:
                     continue
@@ -687,7 +671,8 @@ def build_result_rows(
         result_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
 
         iri = make_iri(
-            ctx, "results",
+            ctx,
+            "results",
             f"{fact.model}-{fact.metric}-{result_id}",
         )
 
@@ -747,9 +732,7 @@ def write_rows(
         if isinstance(fact, Fact) and fact.kind == "model":
             continue
 
-        raise NotImplementedError(
-            f"Unsupported fact type: {type(fact).__name__}"
-        )
+        raise NotImplementedError(f"Unsupported fact type: {type(fact).__name__}")
 
     # Verify that every reported numerical result appears on its cited PDF page.
     tools = KdbTools(ctx.root)
@@ -765,15 +748,11 @@ def write_rows(
             )
 
             if not match.boxes:
-                raise ValueError(
-                    f"Result value {value} was not found "
-                    f"on PDF page {fact.page}"
-                )
+                raise ValueError(f"Result value {value} was not found on PDF page {fact.page}")
 
     # Verify and highlight evidence once.
     evidence = annotate_facts(ctx, paper, facts)
 
-   
     # Organize facts by type.
     model_facts = []
     dataset_facts = []
