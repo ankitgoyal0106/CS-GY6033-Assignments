@@ -122,12 +122,17 @@ EVIDENCE RULES:
 - Do not invent or guess a paper title.
 - Every extracted item must contain an exact quote from the PDF.
 - Include the correct 1-indexed PDF page number.
-- Use the available PDF lookup tools to verify evidence.
-- For table results, use the available value and cell lookup tools.
+- Use PDF lookup tools when evidence is uncertain or ambiguous.
+- Do not repeatedly look up evidence that has already been verified.
+- For numerical results in PDF tables, use find_value to verify the reported number on the cited page.
 - Never invent missing information.
 - Leave optional fields empty when unsupported.
 - Do not confuse training datasets with evaluation benchmarks.
 - Return empty lists when a category has no supported information.
+- For datasets.collection, use only valid ontology collection-method labels.
+- Assign a collection method only when supported by the cited PDF evidence.
+- Do not guess collection methods from general dataset descriptions.
+- If the collection method is unknown, leave collection empty.
 """
 # yours to improve
 
@@ -205,7 +210,7 @@ def extract(
         # Include conversation history, instructions, and tool schemas.
         request_text = repr(request_context.messages) + repr(request_context.model_request_parameters)
 
-        guard.check(request_text, context - output_limit)
+        guard.check(request_text, context)
         return request_context
 
     return agent.run_sync(
@@ -414,39 +419,56 @@ def write_paper_row(
     return f"papers/{iri}"
 
 
+
 def resolve_ontology_iri(
     ontology_root: Path,
     folder: str,
     name: str,
 ) -> str:
-    """Find an ontology term's IRI by its name."""
+    """Resolve an ontology term using its title, preferred label, or aliases."""
 
     directory = ontology_root / folder
     target = name.strip().casefold()
 
     for path in directory.glob("*.md"):
-        fields = {}
+        labels = []
+        iri = None
+        reading_aliases = False
 
         for line in path.read_text(encoding="utf-8").splitlines():
-            if line.strip() == "---" and fields:
-                break
+            stripped = line.strip()
 
-            if ":" in line:
-                key, value = line.split(":", 1)
-                key = key.strip()
+            if stripped == "---":
+                if iri is not None:
+                    break
+                continue
 
-                if key in ("title", "pref_label", "iri"):
-                    fields[key] = value.strip().strip("'\"")
+            if reading_aliases and stripped.startswith("- "):
+                labels.append(stripped[2:].strip("'\""))
+                continue
 
-        labels = [
-            fields.get("title", ""),
-            fields.get("pref_label", ""),
-        ]
+            reading_aliases = False
 
-        if any(label.casefold() == target for label in labels):
-            return fields["iri"]
+            if ":" not in line or line.startswith(" "):
+                continue
+
+            key, value = line.split(":", 1)
+            key = key.strip()
+            value = value.strip().strip("'\"")
+
+            if key in ("title", "pref_label"):
+                labels.append(value)
+            elif key == "iri":
+                iri = value
+            elif key == "alt_labels":
+                reading_aliases = True
+
+        if iri and any(label.casefold() == target for label in labels):
+            return iri
 
     raise ValueError(f"Unknown ontology term '{name}' in {folder}")
+
+
 
 
 def save_rows(
@@ -469,11 +491,12 @@ def save_rows(
     if table not in class_iris:
         raise ValueError(f"Unsupported table: {table}")
 
-    # Preserve existing evidence and dataset collection methods.
     for iri, row in rows.items():
+        # Retrieve information already stored for this entity.
         if table == "datasets":
             existing = ctx.lake.con.execute(
-                "SELECT evidence, collection FROM datasets WHERE iri = ?",
+                "SELECT evidence, collection, aliases, description "
+                "FROM datasets WHERE iri = ?",
                 [iri],
             ).fetchone()
         else:
@@ -485,6 +508,7 @@ def save_rows(
         if existing is None:
             continue
 
+        # Preserve evidence contributed by earlier papers.
         previous_evidence = existing[0] or []
 
         if isinstance(previous_evidence, str):
@@ -495,6 +519,10 @@ def save_rows(
                 row["evidence"].append(ev)
 
         if table == "datasets":
+            row.setdefault("collection", [])
+            row.setdefault("aliases", [])
+
+            # Preserve previously recorded collection methods.
             previous_collection = existing[1] or []
 
             if isinstance(previous_collection, str):
@@ -504,7 +532,29 @@ def save_rows(
                 if method_iri not in row["collection"]:
                     row["collection"].append(method_iri)
 
-    # Write the rows using the professor's required actions.
+            # Merge aliases without duplicates.
+            previous_aliases = existing[2] or []
+
+            if isinstance(previous_aliases, str):
+                previous_aliases = json.loads(previous_aliases)
+
+            known_names = {
+                name.casefold()
+                for name in [row["title"], *row["aliases"]]
+            }
+
+            for alias in previous_aliases:
+                if alias.casefold() not in known_names:
+                    row["aliases"].append(alias)
+                    known_names.add(alias.casefold())
+
+            # Preserve the existing description.
+            previous_description = existing[3]
+
+            if previous_description:
+                row["description"] = previous_description
+
+    # Write rows using the professor's required UpsertObjects action.
     params = {
         "class_iri": class_iris[table],
         "rows": list(rows.values()),
@@ -515,6 +565,7 @@ def save_rows(
     action.submit(ctx, params, plan)
 
     return [f"{table}/{iri}" for iri in rows]
+
 
 
 def make_iri(ctx: Context, table: str, name: str) -> str:
@@ -554,29 +605,44 @@ def build_model_rows(
     return models
 
 
+
 def build_dataset_rows(
     ctx: Context,
     facts: list[tuple[DatasetFact, dict]],
 ) -> dict[str, dict]:
-    """Build dataset rows with collection methods and verified evidence."""
+    """Build dataset rows with metadata and verified evidence."""
 
     datasets = {}
     ontology_root = ctx.root / "ontology"
 
     for fact, ev in facts:
         name = fact.name.strip()
-
         iri = make_iri(ctx, "datasets", name)
 
         if iri not in datasets:
             datasets[iri] = {
                 "iri": iri,
                 "title": name,
+                "aliases": [],
                 "collection": [],
                 "evidence": [],
             }
 
-        # Resolve collection methods using the ontology.
+        row = datasets[iri]
+
+        # Preserve alternative names without duplicates.
+        for alias in fact.aliases:
+            alias = alias.strip()
+            if alias and alias.casefold() not in {
+                value.casefold() for value in [name, *row["aliases"]]
+            }:
+                row["aliases"].append(alias)
+
+        # Store a description when supported by the evidence.
+        if fact.description and not row.get("description"):
+            row["description"] = fact.description.strip()
+
+        # Resolve collection methods to ontology Term IRIs.
         for method in fact.collection:
             method_iri = resolve_ontology_iri(
                 ontology_root,
@@ -584,14 +650,15 @@ def build_dataset_rows(
                 method,
             )
 
-            if method_iri not in datasets[iri]["collection"]:
-                datasets[iri]["collection"].append(method_iri)
+            if method_iri not in row["collection"]:
+                row["collection"].append(method_iri)
 
-        # Avoid duplicate evidence.
-        if ev not in datasets[iri]["evidence"]:
-            datasets[iri]["evidence"].append(ev)
+        # Preserve supporting evidence.
+        if ev not in row["evidence"]:
+            row["evidence"].append(ev)
 
     return datasets
+
 
 
 def build_training_rows(

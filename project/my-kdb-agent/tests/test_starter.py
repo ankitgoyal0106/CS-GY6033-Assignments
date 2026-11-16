@@ -796,7 +796,7 @@ def test_write_rows_preserves_existing_evidence(ctx, paper):
 
 
 def test_annotate_facts_preserves_previous_highlights(ctx, paper):
-    import pymupdf
+    import pymupdf  # type: ignore[import-not-found]
 
     registered = ingest.register(ctx, paper)
 
@@ -1440,3 +1440,101 @@ def test_prompt_guard_runs_again_after_retry(tmp_path, monkeypatch):
 
     assert len(guard_calls) == 2
     assert len(model_calls) == 1
+
+
+
+def test_dataset_preserves_information_from_two_papers(ctx, paper):
+    import json
+
+    # Load the complete collection-method ontology.
+    for domain in ("datasets", "vla-datasets"):
+        shutil.copytree(
+            STARTER / "kdb" / "ontology" / domain,
+            ctx.root / "ontology" / domain,
+            dirs_exist_ok=True,
+        )
+
+    def create_paper(filename, quote):
+        path = paper.parent / filename
+
+        pdf = FPDF()
+        pdf.add_page()
+        pdf.set_font("Helvetica", size=12)
+        pdf.cell(0, 10, quote)
+        pdf.output(str(path))
+
+        return ingest.register(ctx, path, origin="synthetic-test")
+
+    # Paper A: First observation about the dataset.
+    quote_a = "Test Robot Dataset (TRD) was collected through teleoperation."
+    paper_a = create_paper("paper-a.pdf", quote_a)
+
+    fact_a = ingest.DatasetFact(
+        name="Test Robot Dataset",
+        aliases=["TRD"],
+        description="Robot demonstrations collected through teleoperation.",
+        collection=["Teleoperation"],
+        quote=quote_a,
+        page=1,
+    )
+
+    ingest.write_rows(ctx, paper_a, [fact_a])
+
+    # Paper B: Additional information about the same dataset.
+    quote_b = "Test Robot Dataset (RobotData) pools data across robot embodiments."
+    paper_b = create_paper("paper-b.pdf", quote_b)
+
+    fact_b = ingest.DatasetFact(
+        name="Test Robot Dataset",
+        aliases=["RobotData"],
+        description="Robot data pooled across multiple embodiments.",
+        collection=["Cross-embodiment pooling"],
+        quote=quote_b,
+        page=1,
+    )
+
+    ingest.write_rows(ctx, paper_b, [fact_b])
+
+    # Only one dataset row should exist.
+    iri = ctx.iri_base + "datasets/test-robot-dataset"
+
+    saved = ctx.lake.con.execute(
+        "SELECT aliases, description, collection, evidence "
+        "FROM datasets WHERE iri = ?",
+        [iri],
+    ).fetchone()
+
+    assert saved is not None
+
+    aliases, description, collection, evidence = saved
+
+    def decode(value):
+        return json.loads(value) if isinstance(value, str) else value
+
+    aliases = decode(aliases)
+    collection = decode(collection)
+    evidence = decode(evidence)
+
+    # Preserve aliases from both papers.
+    assert set(aliases) == {"TRD", "RobotData"}
+
+    # Preserve the original description.
+    assert description == fact_a.description
+
+    # Preserve both collection methods.
+    assert len(collection) == 2
+
+    # Preserve the PDF evidence from both papers.
+    assert len(evidence) == 2
+    assert {ev["sha256"] for ev in evidence} == {
+        paper_a.sha256,
+        paper_b.sha256,
+    }
+
+    # Confirm no duplicate dataset was created.
+    count = ctx.lake.con.execute(
+        "SELECT COUNT(*) FROM datasets WHERE iri = ?",
+        [iri],
+    ).fetchone()[0]
+
+    assert count == 1
