@@ -529,18 +529,11 @@ def locate_evidence(ctx: Context, paper: Paper, fact: Quote) -> dict:
     if not match.boxes:
         raise ValueError(f"Quote not found on page {fact.page}: {fact.quote}")
 
-    # Combine the matching text boxes into one bounding box.
-    bbox = [
-        min(box[0] for box in match.boxes),
-        min(box[1] for box in match.boxes),
-        max(box[2] for box in match.boxes),
-        max(box[3] for box in match.boxes),
-    ]
-
+    # Each box already covers one complete occurrence of the quote.
     return {
         "sha256": paper.sha256,
         "page": fact.page,
-        "bbox": bbox,
+        "bbox": match.boxes[0],
         "quote": fact.quote,
     }
 

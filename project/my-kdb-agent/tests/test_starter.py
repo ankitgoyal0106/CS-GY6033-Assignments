@@ -509,6 +509,29 @@ def test_ingest_registers_paper_and_writes_model(ctx, paper):
     assert done.checked.errors == []
 
 
+def test_ingest_grounds_one_occurrence_of_a_repeated_quote(ctx, paper):
+    pdf = FPDF(unit="pt", format="letter")
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=10)
+    pdf.text(72, 100, RESULT_QUOTE)
+    pdf.text(72, 300, RESULT_QUOTE)
+    pdf.output(str(paper))
+
+    matches = KdbTools(ctx.root).find_quote(paper.stem, 1, RESULT_QUOTE).boxes
+    assert len(matches) == 2
+
+    agent = ingest.make_agent(scripted({"facts": [FACT]})[0])
+    done = ingest.ingest(ctx, paper, agent, context=32768)
+
+    iri = ctx.iri_base + "models/openvla"
+    saved = ctx.lake.con.execute(
+        "SELECT CAST(json_extract(evidence, '$[0].bbox') AS DOUBLE[]) FROM models WHERE iri = ?",
+        [iri],
+    ).fetchone()
+    assert saved == (matches[0],)
+    assert done.checked.errors == []
+
+
 def seed_robotics_terms(ctx):
     """What okf-seed does with the papers of the library, here for four terms of this test's paper."""
     spec = {
