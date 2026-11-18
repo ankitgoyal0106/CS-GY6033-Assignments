@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 from fpdf import FPDF
-from pydantic_ai.messages import ModelResponse, RetryPromptPart, ToolCallPart
+from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.messages import ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from kdb_tools import config, guard
@@ -25,7 +26,7 @@ from kdb_tools.lake import COMPOSE, Lake, load_config, store_for
 from kdb_tools.report import Report
 from kdb_tools.seed import seed_action
 from kdb_tools.tools import KdbTools
-from kdbagent import ask, cli, ingest
+from kdbagent import ask, cli, disputes, ingest
 from kdbagent import lake as KL
 
 
@@ -301,11 +302,159 @@ def test_the_ingest_agent_sends_back_a_quote_that_is_not_on_the_page(paper):
     assert any("one million" in str(s) for s in seen)
 
 
+def test_ingest_retries_unsupported_legacy_fact_kinds(paper):
+    model, seen = scripted(
+        {"facts": [{
+            "entity": "LIBERO", "kind": "benchmark",
+            "sentence": "LIBERO is a benchmark.", "quote": TERM_QUOTES[("benchmarks", "libero", "LIBERO")],
+            "page": 1,
+        }]},
+        {"results": [{
+            "model": "OpenVLA", "value": 53.7, "metric": "success rate",
+            "benchmark": "LIBERO", "suite": "LIBERO-Long", "quote": RESULT_QUOTE, "page": 1,
+        }]},
+    )
+    out = ingest.extract(ingest.make_agent(model), paper, [1], "Extract supported facts.")
+    assert not out.facts
+    assert [fact.benchmark for fact in out.results] == ["LIBERO"]
+    assert any("facts" in str(message) and "kind" in str(message) for message in seen)
+
+
 def test_the_ingest_agent_can_look_quotes_up_itself(paper):
     agent = ingest.make_agent(scripted({"facts": []})[0], root=paper.parents[1])
     names = {name for ts in agent.toolsets for name in getattr(ts, "tools", {})}
     assert {"find_quote", "find_value", "find_cell", "check_pages"} <= names
 
+
+def test_ingest_ends_lookup_phase_and_retries_final_output(paper):
+    offered_tools = []
+
+    def respond(messages, info):
+        names = {tool.name for tool in info.function_tools}
+        offered_tools.append(names)
+        if names:
+            return ModelResponse(parts=[ToolCallPart(
+                "find_pdf_values", {"page": 1, "values": ["53.7"]},
+            )])
+
+        saw_retry = any(
+            isinstance(part, RetryPromptPart)
+            for message in messages for part in message.parts
+        )
+        return ModelResponse(parts=[ToolCallPart(
+            info.output_tools[0].name,
+            {"models": [{"name": "OpenVLA", "page": 1, "quote": QUOTE if saw_retry else "Missing quote."}]},
+        )])
+
+    agent = ingest.make_agent(FunctionModel(respond), root=paper.parents[1])
+    facts = ingest.extract(agent, paper, [1], "Extract facts and verify evidence.")
+
+    assert [fact.quote for fact in facts.models] == [QUOTE]
+    assert len(offered_tools) == ingest.LOOKUP_REQUEST_LIMIT + 2
+    assert all("find_pdf_values" in names for names in offered_tools[:-2])
+    assert offered_tools[-2:] == [set(), set()]
+
+
+def test_ingest_cli_resumes_after_a_failed_chunk(initialized, paper, monkeypatch, capsys):
+    second_quote = "DiT-A uses a diffusion transformer."
+    doc = FPDF()
+    for line in (QUOTE, "Methods", "Experiments", second_quote):
+        doc.add_page()
+        doc.set_font("Helvetica", size=12)
+        doc.text(10, 20, line)
+    doc.output(str(paper))
+
+    calls = []
+    fail_second_chunk = True
+
+    def respond(messages, info):
+        second_chunk = any("=== page 4 ===" in str(part) for message in messages for part in message.parts)
+        calls.append(4 if second_chunk else 1)
+        if second_chunk and fail_second_chunk:
+            raise UsageLimitExceeded("Test extraction failure")
+        fact = (
+            {"name": "DiT-A", "page": 4, "quote": second_quote} if second_chunk
+            else {"name": "OpenVLA", "page": 1, "quote": QUOTE}
+        )
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"models": [fact]})])
+
+    monkeypatch.setattr(config, "model_from", lambda cfg: FunctionModel(respond))
+    checkpoints = initialized / "checkpoints"
+    args = ("ingest", str(paper), "--checkpoint-dir", str(checkpoints))
+    assert kdb(initialized, *args) == 1
+    assert calls == [1, 4]
+    assert len(list(checkpoints.rglob("*.json"))) == 1
+    assert "Test extraction failure" in capsys.readouterr().err
+
+    fail_second_chunk = False
+    assert kdb(initialized, *args) == 0
+    assert calls == [1, 4, 4]
+    assert "Pages 1-3: reusing saved extraction" in capsys.readouterr().err
+    assert len(list(checkpoints.rglob("*.json"))) == 2
+
+    ctx = KL.open_context(initialized / "kdb.toml", initialized / "kdb")
+    try:
+        assert ctx.lake.con.execute("SELECT title FROM models ORDER BY title").fetchall() == [
+            ("DiT-A",), ("OpenVLA",),
+        ]
+    finally:
+        ctx.lake.close()
+
+
+def test_ingest_can_look_up_multiple_pdf_values_in_one_call(paper):
+    root = paper.parents[1]
+    tools = KdbTools(root)
+    requests = []
+
+    def respond(messages, info):
+        requests.append(1)
+        if len(requests) == 1:
+            return ModelResponse(parts=[ToolCallPart(
+                "find_pdf_values", {"page": 1, "values": ["53.7", "970", "53.7"]},
+            )])
+
+        result = next(part.content for part in messages[-1].parts if isinstance(part, ToolReturnPart))
+        assert set(result) == {"53.7", "970"}
+        for value, match in result.items():
+            boxes = tools.find_value(paper.stem, 1, value).boxes
+            assert boxes
+            assert match == {"boxes": boxes, "total_matches": len(boxes)}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"results": []})])
+
+    agent = ingest.make_agent(FunctionModel(respond), root=root)
+    ingest.extract(agent, paper, [1], "Extract result values.")
+    assert len(requests) == 2
+
+
+def test_ingest_loads_condition_labels_from_the_ontology(paper):
+    root = paper.parents[1]
+    terms = {
+        "robotics/tasks": ("result task", "Cabinet opening"),
+        "robotics/benchmarks": ("result benchmark or suite", "Cabinet Suite"),
+        "robotics/embodiments": ("result embodiment", "Fixture robot"),
+        "robotics/perturbations": ("result perturbation", "Camera shift"),
+        "vla-datasets/collection": ("dataset collection", "Fixture demonstrations"),
+        "datasets/roles": ("training role", "Fixture training role"),
+        "vla-datasets/roles": ("training role", "Fixture VLA role"),
+    }
+    for folder, (_, label) in terms.items():
+        directory = root / "ontology" / folder
+        directory.mkdir(parents=True)
+        (directory / "term.md").write_text(
+            f"---\ntype: Term\npref_label: {label}\n---\n", encoding="utf-8"
+        )
+
+    def respond(messages, info):
+        instructions = info.instructions or ""
+        for field, label in terms.values():
+            assert any(
+                line.startswith(f"Seeded {field} labels: ") and label in line
+                for line in instructions.splitlines()
+            )
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"results": []})])
+
+    agent = ingest.make_agent(FunctionModel(respond), root=root)
+    ingest.extract(agent, paper, [1], "Extract results.")
 
 FACT = {
     "entity": "OpenVLA",
@@ -454,6 +603,25 @@ def test_the_ask_agent_reads_rows_not_pages():
     agent = ask.make_agent(scripted({"answerable": False})[0])
     names = {name for ts in agent.toolsets for name in getattr(ts, "tools", {})}
     assert {"query_objects", "get_object"} <= names and not {"list_pages", "read_page"} & names
+
+
+def test_ask_rejects_oversized_tool_response_before_next_request(initialized, monkeypatch, capsys):
+    path = initialized / "kdb.toml"
+    path.write_text(path.read_text().replace("context = 32768", "context = 4096", 1))
+    calls = []
+
+    def respond(messages, info):
+        calls.append(1)
+        if len(calls) == 1:
+            return ModelResponse(parts=[ToolCallPart("get_object", {"iri": "https://example.org/result"})])
+        pytest.fail("The oversized follow-up request reached the model")
+
+    monkeypatch.setattr(config, "model_from", lambda cfg: FunctionModel(respond))
+    monkeypatch.setattr(KdbTools, "get_object", lambda self, iri: {"iri": iri, "description": "evidence " * 2500})
+
+    assert kdb(initialized, "ask", "What is the result?") == 1
+    assert calls == [1]
+    assert "more than the 3072 that fit a 4096-token context" in capsys.readouterr().err
 
 
 def test_the_ask_agent_sends_back_evidence_that_is_not_on_the_row(ctx, paper):
@@ -787,16 +955,11 @@ def test_write_rows_preserves_existing_evidence(ctx, paper):
 
     evidence = json.loads(saved[0]) if isinstance(saved[0], str) else saved[0]
 
-    # Both original and new evidence must remain.
-    quotes = {item["quote"] for item in evidence}
-
-    assert QUOTE in quotes
-    assert RESULT_QUOTE in quotes
-    assert len(evidence) == 2
+    assert [item["quote"] for item in evidence] == [QUOTE, RESULT_QUOTE]
 
 
 def test_annotate_facts_preserves_previous_highlights(ctx, paper):
-    import pymupdf  # type: ignore[import-not-found]
+    from pypdf import PdfReader
 
     registered = ingest.register(ctx, paper)
 
@@ -825,14 +988,9 @@ def test_annotate_facts_preserves_previous_highlights(ctx, paper):
     # Verify that the annotated PDF exists.
     assert annotated.exists()
 
-    # Both highlights should exist in the final PDF.
-    with pymupdf.open(annotated) as doc:
-        # Keep the page object alive while reading annotations.
-        page = doc[0]
-
-        highlight_count = sum(1 for ann in (page.annots() or []) if ann.type[1] == "Highlight")
-
-        assert highlight_count >= 2
+    annotations = PdfReader(annotated).pages[0].get("/Annots", [])
+    highlight_count = sum(ref.get_object().get("/Subtype") == "/Highlight" for ref in annotations)
+    assert highlight_count >= 2
 
 
 def test_structured_extraction_schema():
@@ -914,6 +1072,69 @@ def test_collect_chunk_facts(paper):
     assert collected.paper_title == "OpenVLA: An Open-Source Vision-Language-Action Model"
 
 
+def test_ingest_links_an_explicit_correction_without_replacing_the_prior_result(ctx, paper, caplog):
+    seed_robotics_terms(ctx)
+    original = {
+        "model": "OpenVLA", "metric": "success rate", "value": 53.7, "quote": RESULT_QUOTE,
+        "page": 1, "task": "Pick and place", "benchmark": "LIBERO", "suite": "LIBERO-Long",
+        "embodiment": "Franka Panda", "trials_reported": False,
+    }
+    older, _ = scripted({
+        "models": [{"name": "OpenVLA", "page": 1, "quote": QUOTE}],
+        "results": [original],
+    })
+    earlier = ingest.ingest(ctx, paper, ingest.make_agent(older, root=ctx.root), 32768)
+    [old_iri] = [path.split("/", 1)[1] for path in earlier.rows if path.startswith("results/")]
+    old_row = ctx.lake.con.execute("SELECT * FROM results WHERE iri = ?", [old_iri]).fetchone()
+    assert not earlier.checked.errors
+
+    correction = "We correct the earlier OpenVLA result on LIBERO-Long: the success rate was 58.4 percent."
+    repeat = "In a separate ten-trial repeat on LIBERO-Long, OpenVLA achieved 62.1 percent success."
+    newer_pdf = paper.with_name("2501.00001.pdf")
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=10)
+    pdf.text(10, 20, correction)
+    pdf.text(10, 30, repeat)
+    pdf.output(str(newer_pdf))
+
+    def respond(messages, info):
+        returns = [part.content for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart("find_prior_claims", {"search": "OpenVLA"})])
+        claim = f"{old_iri}#evidence/0"
+        assert claim in str(returns[-1])
+        assert RESULT_QUOTE in str(returns[-1])
+        output = {
+            "results": [
+                dict(original, value=58.4, quote=correction),
+                dict(original, value=62.1, quote=repeat, trials=10, trials_reported=True),
+            ],
+            "disputes": [
+                {"claim": claim, "table": "results", "page": 1, "quote": correction},
+                {"claim": claim, "table": "results", "page": 1, "quote": repeat},
+            ],
+        }
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, output)])
+
+    agent = ingest.make_agent(FunctionModel(respond), root=ctx.root, lake_ctx=ctx)
+    newer = ingest.ingest(ctx, newer_pdf, agent, 32768)
+    assert not newer.checked.errors and not newer.checked.warnings
+    assert ctx.lake.con.execute("SELECT * FROM results WHERE iri = ?", [old_iri]).fetchone() == old_row
+    assert ctx.lake.con.execute("SELECT count(*) FROM results").fetchone() == (3,)
+    corrected_iri, = ctx.lake.con.execute("SELECT iri FROM results WHERE value = 58.4").fetchone()
+    [contested_path] = [path for path in newer.rows if path.startswith("contested/")]
+    contested = KdbTools(ctx.root, ctx=ctx).get_object(contested_path.split("/", 1)[1])
+    assert contested["claim"] == f"{old_iri}#evidence/0"
+    assert contested["disputed_by"] == [f"{corrected_iri}#evidence/0"]
+    assert contested["evidence"][0]["quote"] == correction
+    assert "result conditions do not match" in caplog.text
+    snapshot = ctx.lake.snapshot()
+    duplicate = disputes.Dispute(claim=contested["claim"], table="results", page=1, quote=correction)
+    assert disputes.write_disputes(ctx, newer.paper.pdf, newer.paper.sha256, [duplicate], newer.rows) == [contested_path]
+    assert ctx.lake.snapshot() == snapshot
+
+
 def test_annotate_model_fact(ctx, paper):
     registered = ingest.register(ctx, paper)
 
@@ -964,31 +1185,56 @@ def test_write_rows_structured_model(ctx, paper):
     assert checked.warnings == []
 
 
-def test_write_rows_training(ctx, paper):
-    quote = "OpenVLA was trained on the Open X-Embodiment dataset."
+def test_write_rows_training(ctx, paper, caplog):
+    quote = "OpenVLA was pretrained on the Robot Corpus (RC)."
+    dataset_quote = "The Robot Corpus (RC) was collected by teleoperation."
+    missing_quote = "OpenVLA was also pretrained on an External Dataset."
 
     pdf = FPDF()
     pdf.add_page()
     pdf.set_font("Helvetica", size=12)
-    pdf.cell(0, 10, quote)
+    for text in (quote, dataset_quote, missing_quote):
+        pdf.text(10, pdf.get_y(), text)
+        pdf.ln(10)
 
     path = paper.parent / "synthetic-training-test.pdf"
     pdf.output(str(path))
 
     registered = ingest.register(ctx, path, origin="synthetic-test")
+    for domain in ("datasets", "vla-datasets"):
+        shutil.copytree(
+            STARTER / "kdb" / "ontology" / domain,
+            ctx.root / "ontology" / domain,
+            dirs_exist_ok=True,
+        )
+    ingest.write_rows(ctx, registered, [
+        ingest.ModelFact(name="OpenVLA", quote=quote, page=1),
+        ingest.DatasetFact(
+            name="Robot Corpus", aliases=["RC"], collection=["Teleoperation"],
+            quote=dataset_quote, page=1,
+        ),
+    ])
 
     fact = ingest.TrainingFact(
         model="OpenVLA",
-        dataset="Open X-Embodiment",
+        dataset="rc",
+        role="Pretraining",
         quote=quote,
         page=1,
     )
+    missing_dataset = ingest.DatasetFact(
+        name="External Dataset", quote=missing_quote, page=1,
+    )
+    unresolved = fact.model_copy(update={"dataset": "External Dataset", "quote": missing_quote})
 
-    rows = ingest.write_rows(ctx, registered, [fact])
+    rows = ingest.write_rows(ctx, registered, [fact, missing_dataset, unresolved])
 
-    iri = ctx.iri_base + "trained_on/openvla--open-x-embodiment--unspecified"
+    iri = ctx.iri_base + "trained_on/openvla--robot-corpus--pretraining"
 
     assert rows == [f"trained_on/{iri}"]
+    assert "External Dataset): dataset row is missing" in caplog.text
+    assert ctx.lake.con.execute("SELECT title FROM datasets").fetchall() == [("Robot Corpus",)]
+    assert ctx.lake.con.execute("SELECT count(*) FROM trained_on").fetchone() == (1,)
 
     saved = ctx.lake.con.execute(
         "SELECT model, dataset, evidence FROM trained_on WHERE iri = ?",
@@ -997,11 +1243,76 @@ def test_write_rows_training(ctx, paper):
 
     assert saved is not None
     assert saved[0] == ctx.iri_base + "models/openvla"
-    assert saved[1] == ctx.iri_base + "datasets/open-x-embodiment"
+    assert saved[1] == ctx.iri_base + "datasets/robot-corpus"
     assert saved[2]
+    assert ingest.check(ctx, rows).errors == []
+
+
+def test_ingest_merges_aliases_and_keeps_supported_training_links(ctx, paper, caplog):
+    for domain in ("datasets", "vla-datasets"):
+        shutil.copytree(
+            STARTER / "kdb" / "ontology" / domain, ctx.root / "ontology" / domain, dirs_exist_ok=True,
+        )
+
+    def ingest_paper(filename, lines, output):
+        pdf = FPDF()
+        pdf.add_page()
+        pdf.set_font("Helvetica", size=10)
+        for number, line in enumerate(lines):
+            pdf.text(10, 20 + 10 * number, line)
+        path = paper.with_name(filename)
+        pdf.output(str(path))
+        model, _ = scripted(output)
+        return ingest.ingest(ctx, path, ingest.make_agent(model, root=ctx.root), 32768)
+
+    model_name = "Atlas Policy (AP) is a robot policy."
+    corpus = "The Robot Corpus (RC) was collected by teleoperation."
+    first = ingest_paper("2406.09247.pdf", [model_name, corpus], {
+        "models": [{"name": "Atlas Policy", "aliases": ["AP"], "page": 1, "quote": model_name}],
+        "datasets": [{"name": "Robot Corpus", "aliases": ["RC"], "collection": ["Teleoperation"],
+                      "page": 1, "quote": corpus}],
+    })
+    assert not first.checked.errors
+
+    model_alias = "AP, also called the Atlas Agent, is our starting policy."
+    dataset_alias = "RC is also called the Robot Data Collection."
+    training = "Atlas Agent was pretrained on the Robot Data Collection."
+    training_only = "Wilson Policy was fine-tuned on RC."
+    unknown_role = "Wilson Policy used RC in an unclassified training stage."
+    second = ingest_paper("2406.09248.pdf", [model_alias, dataset_alias, training, training_only, unknown_role], {
+        "models": [{"name": "AP", "aliases": ["Atlas Agent"], "page": 1, "quote": model_alias}],
+        "datasets": [{"name": "RC", "aliases": ["Robot Data Collection"], "page": 1, "quote": dataset_alias}],
+        "training": [
+            {"model": model, "dataset": dataset, "role": role, "page": 1, "quote": quote}
+            for model, dataset, role, quote in (
+                ("Atlas Agent", "Robot Data Collection", "Pretrained on", training),
+                ("Wilson Policy", "RC", "Fine-tuning", training_only),
+                ("Wilson Policy", "RC", "Unclassified stage", unknown_role),
+            )
+        ],
+    })
+
+    assert not second.checked.errors and not second.checked.warnings
+    assert "training role 'Unclassified stage' could not be resolved" in caplog.text
+    base = ctx.iri_base
+    tools = KdbTools(ctx.root, ctx=ctx)
+    atlas = tools.get_object(base + "models/atlas-policy")
+    corpus_row = tools.get_object(base + "datasets/robot-corpus")
+    wilson = tools.get_object(base + "models/wilson-policy")
+    assert atlas["title"] == "Atlas Policy" and atlas["aliases"] == ["AP", "Atlas Agent"]
+    assert corpus_row["title"] == "Robot Corpus" and corpus_row["aliases"] == ["RC", "Robot Data Collection"]
+    assert len(atlas["evidence"]) == len(corpus_row["evidence"]) == 2
+    assert wilson["evidence"][0]["quote"] == "Wilson Policy"
+    assert ctx.lake.con.execute("SELECT count(*) FROM models").fetchone() == (2,)
+    assert ctx.lake.con.execute("SELECT count(*) FROM datasets").fetchone() == (1,)
+    assert ctx.lake.con.execute("SELECT model, dataset FROM trained_on ORDER BY model").fetchall() == [
+        (base + "models/atlas-policy", base + "datasets/robot-corpus"),
+        (base + "models/wilson-policy", base + "datasets/robot-corpus"),
+    ]
 
 
 def test_write_rows_result(ctx, paper):
+    seed_robotics_terms(ctx)
     registered = ingest.register(ctx, paper)
 
     model_fact = ingest.ModelFact(
@@ -1014,6 +1325,11 @@ def test_write_rows_result(ctx, paper):
         model="OpenVLA",
         value=53.7,
         metric="success rate",
+        task="Pick and place",
+        benchmark="LIBERO",
+        suite="LIBERO-Long",
+        embodiment="Franka Panda",
+        trials_reported=False,
         quote=RESULT_QUOTE,
         page=1,
     )
@@ -1033,7 +1349,7 @@ def test_write_rows_result(ctx, paper):
     assert saved[3]
 
 
-def test_ingest_structured_result(ctx, paper):
+def test_ingest_structured_result(ctx, paper, caplog):
     seed_robotics_terms(ctx)
     response = {
         "models": [
@@ -1059,6 +1375,13 @@ def test_ingest_structured_result(ctx, paper):
         ],
     }
 
+    valid = response["results"][0]
+    response["results"] = [
+        dict(valid, benchmark=None, suite=None),
+        dict(valid, suite="Unseeded suite"),
+        dict(valid, trials_reported=None),
+        valid,
+    ]
     model, _ = scripted(response)
     agent = ingest.make_agent(model)
 
@@ -1068,18 +1391,18 @@ def test_ingest_structured_result(ctx, paper):
         agent,
         context=32768,
     )
-    # print("Validation errors:", [(p.rule, p.message) for p in done.checked.errors])
-    # print("Validation warnings:", [(p.rule, p.message) for p in done.checked.warnings])
-
-    assert len(done.facts) == 2
+    assert "missing benchmark, missing suite" in caplog.text
+    assert "unmapped suite 'Unseeded suite'" in caplog.text
+    assert "missing trials" in caplog.text
+    assert len(done.facts) == 5
     assert len(done.rows) == 2
 
     assert any(row.startswith("models/") for row in done.rows)
     assert any(row.startswith("results/") for row in done.rows)
 
-    saved = ctx.lake.con.execute("SELECT value, metric FROM results").fetchone()
+    saved = ctx.lake.con.execute("SELECT value, metric FROM results").fetchall()
 
-    assert saved == (53.7, "success rate")
+    assert saved == [(53.7, "success rate")]
     assert done.checked.errors == []
     assert done.checked.warnings == []
 
@@ -1278,17 +1601,15 @@ def test_rejects_incorrect_result_value(ctx, paper):
         ingest.write_rows(ctx, registered, [fact])
 
 
-def test_invalid_result_triggers_model_retry(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+def test_invalid_result_triggers_model_retry(tmp_path):
     from fpdf import FPDF
     from pydantic_ai.models.function import FunctionModel
     from pydantic_ai.messages import ModelResponse, ToolCallPart
     from kdb_tools.agent import Chunk
-    from kdb_tools.tools import KdbTools
     from kdbagent.ingest import make_agent
 
     # Create a small PDF containing the correct value.
-    quote = "OpenVLA achieved 80.0 percent success."
+    quote = "OpenVLA achieved 80% success."
     pdf_path = tmp_path / "test_paper.pdf"
 
     pdf = FPDF()
@@ -1296,13 +1617,6 @@ def test_invalid_result_triggers_model_retry(tmp_path, monkeypatch):
     pdf.set_font("Helvetica", size=12)
     pdf.cell(0, 10, quote)
     pdf.output(str(pdf_path))
-
-    # Simulate finding only the correct numerical value.
-    def fake_find_value(self, document, page, value):
-        boxes = [(0, 0, 100, 20)] if value == "80.0" else []
-        return SimpleNamespace(boxes=boxes)
-
-    monkeypatch.setattr(KdbTools, "find_value", fake_find_value)
 
     calls = []
 
@@ -1370,14 +1684,18 @@ def test_oversized_prompt_rejected_before_model(tmp_path):
     agent = ingest.make_agent(FunctionModel(respond))
 
     # Deliberately provide too little context for this request.
+    large_prompt = "Extract information from this paper. " * 10000
+
     with pytest.raises(guard.PromptTooLong):
         ingest.extract(
             agent,
             pdf_path,
             [1],
-            "Extract information from this paper.",
-            context=8193,
+            large_prompt,
+            context=32768,
         )
+
+    assert calls == []
 
     # Verify the request was blocked before reaching the model.
     assert len(calls) == 0
@@ -1538,3 +1856,64 @@ def test_dataset_preserves_information_from_two_papers(ctx, paper):
     ).fetchone()[0]
 
     assert count == 1
+
+
+def test_ingest_highlights_the_selected_openvla_oft_cell(ctx, caplog):
+    relative_pdf = Path('kdb/papers/2502.19645.pdf')
+    source = STARTER / relative_pdf
+    if not source.is_file():
+        pytest.skip('requires the course-pinned OpenVLA-OFT PDF')
+    pdf = ctx.root / 'papers' / source.name
+    shutil.copyfile(source, pdf)
+    shutil.copytree(
+        STARTER / 'kdb' / 'ontology' / 'robotics',
+        ctx.root / 'ontology' / 'robotics',
+        dirs_exist_ok=True,
+    )
+
+    model_iri = ctx.iri_base + 'models/openvla-oft'
+    params = {'class_iri': MODEL, 'rows': [{'iri': model_iri, 'title': 'OpenVLA-OFT'}]}
+    action = UpsertObjects()
+    action.submit(ctx, params, action.dry_run(ctx, params))
+
+    expected_bbox = [448.52, 365.44, 462.01, 373.15]
+    tools = KdbTools(ctx.root, ctx=ctx)
+    assert len(tools.find_value('2502.19645', 6, '94.5').boxes) == 3
+
+    oft_result = {
+        'model': 'OpenVLA-OFT (OpenVLA (fine-tuned) + PD&AC, Cont-L1) (ours)',
+        'metric': 'success rate (%)', 'value': 94.5,
+        'quote': '94.5', 'page': 6, 'cell_bbox': [448.5, 365.4, 462.0, 373.2],
+        'task': 'Long-horizon manipulation', 'benchmark': 'LIBERO',
+        'suite': 'LIBERO-Long', 'embodiment': 'Franka Panda',
+        'trials': 500, 'trials_reported': True,
+    }
+    variant = "OpenVLA (fine-tuned) + PD & AC"
+    variant_result = dict(
+        oft_result, model=variant, value=86.5, quote="86.5",
+        cell_bbox=[448.52, 551.62, 462.01, 559.33],
+    )
+    incomplete_label = dict(variant_result, model="OpenVLA (fine-tuned)")
+    model, _ = scripted({"results": [oft_result, incomplete_label, variant_result]})
+    agent = ingest.make_agent(model, root=ctx.root)
+    facts = ingest.extract(agent, pdf, [6], 'Extract the wrist-camera and proprioception result.')
+    paper = ingest.register(ctx, pdf)
+    paths = ingest.write_rows(ctx, paper, facts.results)
+    variant_iri = ctx.iri_base + "models/openvla-fine-tuned-pd-ac"
+    assert f"models/{variant_iri}" in paths
+    assert "model label could not be verified" in caplog.text
+    path, variant_path = [path for path in paths if path.startswith("results/")]
+    row = tools.get_object(path.split('/', 1)[1])
+
+    assert row['model'] == model_iri
+    assert row['evidence'] == [{
+        'sha256': paper.sha256, 'page': 6, 'value': '94.5', 'bbox': expected_bbox,
+    }]
+    variant_model = tools.get_object(variant_iri)
+    assert variant_model["title"] == variant
+    assert variant_model["evidence"][0]["quote"] == variant
+    assert tools.get_object(variant_path.split("/", 1)[1])["model"] == variant_iri
+    assert ctx.lake.con.execute(
+        "SELECT count(*) FROM results r LEFT JOIN models m ON r.model = m.iri WHERE m.iri IS NULL"
+    ).fetchone() == (0,)
+    assert not G.ground(ctx.root, pages=paths, lake=ctx.lake, store=ctx.store).errors

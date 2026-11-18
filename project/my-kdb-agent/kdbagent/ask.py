@@ -18,6 +18,8 @@ from kdb_tools.tools import KdbTools, ToolInputError
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry, RunContext
 
+from .request_guard import request_size_guard
+
 INSTRUCTIONS = (
     "You answer questions using only a lake of rows about vision-language-action robot models: papers, models, "
     "datasets, training links and results. List the classes, query the rows you need, and write each sentence of "
@@ -87,5 +89,9 @@ def make_agent(model, settings: dict | None = None, retries: int = 2) -> Agent[K
     return agent
 
 
-def answer(agent: Agent[KdbTools, Answer], ctx: Context, question: str) -> Answer:
-    return agent.run_sync(question, deps=KdbTools(ctx.root, ctx=ctx)).output
+def answer(agent: Agent[KdbTools, Answer], ctx: Context, question: str, *, context: int = 32768) -> Answer:
+    return agent.run_sync(
+        question,
+        deps=KdbTools(ctx.root, ctx=ctx),
+        capabilities=[request_size_guard(context)],
+    ).output

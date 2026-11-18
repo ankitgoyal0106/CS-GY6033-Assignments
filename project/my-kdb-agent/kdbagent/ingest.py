@@ -12,18 +12,27 @@ contested claims, and write_rows, which turns the facts into rows of the VLA tab
 
 from __future__ import annotations
 
+import logging
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from tempfile import TemporaryDirectory
+from typing import Annotated, Literal
 
+import pdfplumber
 from kdb_tools import guard
 from kdb_tools.actions import Context
 from kdb_tools.actions.objects import RegisterMedia
 from kdb_tools.agent import Chunk, Quote, extraction_agent, pdf_chunks
+from kdb_tools.bundle import read_page
+from kdb_tools.locate import find_quote as find_pdf_boxes
+from kdb_tools.locate import inside
 from kdb_tools.media import sha256_of
 from kdb_tools.tools import Checked, KdbTools
-from pydantic import BaseModel, Field
-from pydantic_ai import Agent
+from kdb_tools.validate import normalize_name
+from physical_ai_kdb.rules import missing_conditions, vla
+from pydantic import BaseModel, Field, ValidationError
+from pydantic_ai import Agent, RunContext
 from kdb_tools.annotate import highlight
 import re
 import json
@@ -31,13 +40,21 @@ from kdb_tools.actions.objects import RegisterMedia, UpsertObjects
 import hashlib
 from pydantic_ai import ModelRetry
 from pydantic_ai.capabilities import Hooks
+from pydantic_ai.exceptions import AgentRunError
+from pydantic_ai.usage import UsageLimits
+
+from .disputes import Dispute, PriorClaim, find_prior_claims as lookup_prior_claims, write_disputes
+from .request_guard import request_size_guard
+
+logger = logging.getLogger(__name__)
+LOOKUP_REQUEST_LIMIT = 8
 
 
 class Fact(Quote):
     entity: str = Field(
-        description="the model, dataset or benchmark the sentence is about, named as the paper names it"
+        description="the model the sentence is about, named as the paper names it"
     )
-    kind: Literal["model", "dataset", "benchmark"]
+    kind: Literal["model"]
     sentence: str = Field(description="one sentence in your own words that the quote supports")
 
 
@@ -68,6 +85,12 @@ class ResultFact(Quote):
     model: str
     value: float
     metric: str
+    cell_bbox: list[float] | None = Field(
+        default=None,
+        min_length=4,
+        max_length=4,
+        description="For a PDF table result, the value's [x0, y0, x1, y1] box from find_value",
+    )
     task: str | None = None
     benchmark: str | None = None
     suite: str | None = None
@@ -86,6 +109,7 @@ class ChunkFacts(BaseModel):
     datasets: list[DatasetFact] = Field(default_factory=list)
     training: list[TrainingFact] = Field(default_factory=list)
     results: list[ResultFact] = Field(default_factory=list)
+    disputes: list[Dispute] = Field(default_factory=list)
     paper_title: str | None = Field(
         default=None,
         description="Exact paper title as printed in the PDF, if visible on these pages",
@@ -96,7 +120,7 @@ INSTRUCTIONS = """
 You are extracting evidence-grounded information from research papers
 about vision-language-action (VLA) robot models.
 
-Read only the provided PDF pages.
+Use the provided PDF pages as the source of all new evidence.
 
 Extract information into these categories:
 
@@ -117,22 +141,40 @@ Extract information into these categories:
    value, metric, benchmark, task, suite, embodiment,
    perturbation, and trial count when reported.
 
+5. disputes:
+   Only when the paper explicitly corrects or challenges an earlier statement, use
+   find_prior_claims with a specific model or dataset name. Copy the exact prior reference
+   as claim and set table to the table of a new fact you are returning. The dispute's page
+   and quote must match the new fact's exact prose evidence. Comparing scores on different
+   models, metrics, or evaluation conditions does not establish a dispute. If no prior
+   reference supports the statement being challenged, omit the dispute.
+
 EVIDENCE RULES:
 - Extract the paper's exact title when it appears on the provided pages.
 - Do not invent or guess a paper title.
 - Every extracted item must contain an exact quote from the PDF.
 - Include the correct 1-indexed PDF page number.
-- Use PDF lookup tools when evidence is uncertain or ambiguous.
-- Do not repeatedly look up evidence that has already been verified.
-- For numerical results in PDF tables, use find_value to verify the reported number on the cited page.
+- Copy clear prose quotes directly. The validator checks them against the PDF.
+- Batch table value lookups by page with find_pdf_values and reuse the returned boxes.
+  Submit the structured output as soon as you have the evidence. If lookup tools become
+  unavailable, use the evidence already in the conversation and omit unsupported items.
+- For a result in prose, quote the supporting sentence.
+- For a result in a PDF table, set quote to the exact printed value and cell_bbox to the matching box.
+- When a value appears more than once, choose the box for the result's actual row and column. Omit the result if you cannot identify the cell.
 - Never invent missing information.
 - Leave optional fields empty when unsupported.
-- Do not confuse training datasets with evaluation benchmarks.
+- For a result's task, use the robot activity or skill established by the table caption,
+  evaluation setup, or suite description in the supplied pages.
+- Each result needs a task, benchmark, suite, and embodiment. Choose the seeded labels supported
+  by the paper. Use perturbation only when applicable. Omit results with unresolved required conditions.
+- For each result, set trials_reported to true with the stated count, or false with trials empty
+  when the evaluation does not report a count. Never invent the count.
+- Use aliases only when the paper identifies them as names for the same entity.
+- Put dataset facts in datasets when the evidence supports a seeded collection method or
+  explicitly gives another name for the same dataset. Leave collection empty for alias-only facts.
+- Include a training link only when its evidence supports the model, dataset and a seeded training
+  role. Use the paper's description of how the dataset was used to choose the role.
 - Return empty lists when a category has no supported information.
-- For datasets.collection, use only valid ontology collection-method labels.
-- Assign a collection method only when supported by the cited PDF evidence.
-- Do not guess collection methods from general dataset descriptions.
-- If the collection method is unknown, leave collection empty.
 """
 # yours to improve
 
@@ -157,30 +199,77 @@ class Ingested:
     checked: Checked = field(default_factory=Checked)  # okf-validate and okf-ground on those rows only
 
 
-def make_agent(model, root: Path | None = None, settings: dict | None = None) -> Agent[Chunk, ChunkFacts]:
-    """The chunk agent. Given the kDB root, it can also call find_quote, find_value, find_cell and check_pages
-    from kdb-tools, so it can look a quote up before it answers instead of being sent back."""
+def extraction_instructions(root: Path | None) -> str:
+    instructions = INSTRUCTIONS
+    if root is not None:
+        term_folders = {
+            "result task": ("robotics/tasks",),
+            "result benchmark or suite": ("robotics/benchmarks",),
+            "result embodiment": ("robotics/embodiments",),
+            "result perturbation": ("robotics/perturbations",),
+            "dataset collection": ("vla-datasets/collection",),
+            "training role": ("datasets/roles", "vla-datasets/roles"),
+        }
+        for field, folders in term_folders.items():
+            labels = []
+            for folder in folders:
+                for path in sorted((root / "ontology" / folder).glob("*.md")):
+                    frontmatter = read_page(root, path).frontmatter or {}
+                    label = frontmatter.get("pref_label")
+                    if frontmatter.get("type") == "Term" and isinstance(label, str) and label.strip():
+                        labels.append(label)
+            if labels:
+                instructions += f"\nSeeded {field} labels: " + ", ".join(dict.fromkeys(labels)) + ".\n"
+    return instructions
+
+
+def make_agent(
+    model, root: Path | None = None, settings: dict | None = None, *, lake_ctx: Context | None = None
+) -> Agent[Chunk, ChunkFacts]:
+    """The chunk agent. Given the kDB root, it can look up PDF evidence with tools."""
     settings = dict(settings or {})
     settings.setdefault("max_tokens", 8192)
-    agent = extraction_agent(model, ChunkFacts, INSTRUCTIONS, root=root, settings=settings)
+    agent = extraction_agent(model, ChunkFacts, extraction_instructions(root), root=root, settings=settings)
+    if lake_ctx is not None:
+        @agent.tool
+        def find_prior_claims(
+            ctx: RunContext[Chunk], search: Annotated[str, Field(min_length=2, max_length=100)]
+        ) -> list[PriorClaim]:
+            """Find up to eight earlier evidence references for an explicit correction."""
+            return lookup_prior_claims(lake_ctx, ctx.deps.document, search)
+
     if root is not None:
         tools = KdbTools(root)
+
+        @agent.tool
+        def find_pdf_values(
+            ctx: RunContext[Chunk],
+            page: int,
+            values: Annotated[list[str], Field(min_length=1, max_length=20)],
+        ) -> dict[str, dict[str, list[list[float]] | int]]:
+            """Look up several exact printed values on one page of this chunk. Page numbers start at 1.
+            Each value returns up to 10 boxes in bottom-left PDF coordinates and the total match count.
+            If more boxes are needed for a value, use find_value for that value.
+            """
+            if page < 1 or page not in ctx.deps.pages:
+                raise ModelRetry(f"Page {page} is outside this chunk. Use one of {ctx.deps.pages}.")
+            with pdfplumber.open(ctx.deps.document) as doc:
+                pdf_page = doc.pages[page - 1]
+                results = {}
+                for value in dict.fromkeys(values):
+                    boxes = find_pdf_boxes(pdf_page, value)
+                    results[value] = {"boxes": boxes[:10], "total_matches": len(boxes)}
+            return results
 
         @agent.output_validator
         def verify_result_values(ctx, out: ChunkFacts) -> ChunkFacts:
             problems = []
 
             for fact in out.results:
-                value = str(fact.value)
-
-                match = tools.find_value(
-                    ctx.deps.document.stem,
-                    fact.page,
-                    value,
-                )
-
-                if not match.boxes:
-                    problems.append(f"{fact.model}: value {value} was not found on PDF page {fact.page}.")
+                try:
+                    locate_result_value(tools, ctx.deps.document.stem, fact)
+                except ValueError as exc:
+                    problems.append(f"{fact.model}: {exc}")
 
             if problems:
                 raise ModelRetry(
@@ -202,21 +291,16 @@ def extract(
 ) -> ChunkFacts:
     hooks = Hooks()
 
-    @hooks.on.before_model_request
-    async def check_request_size(ctx, request_context):
-        settings = request_context.model_settings or {}
-        output_limit = int(settings.get("max_tokens", 8192))
-
-        # Include conversation history, instructions, and tool schemas.
-        request_text = repr(request_context.messages) + repr(request_context.model_request_parameters)
-
-        guard.check(request_text, context)
-        return request_context
+    @hooks.on.prepare_tools
+    async def limit_evidence_lookups(ctx, tool_defs):
+        # Output tools stay available, including for evidence-validation retries.
+        return tool_defs if ctx.usage.requests < LOOKUP_REQUEST_LIMIT else []
 
     return agent.run_sync(
         prompt,
         deps=Chunk(pdf, pages),
-        capabilities=[hooks],
+        capabilities=[hooks, request_size_guard(context)],
+        usage_limits=UsageLimits(request_limit=LOOKUP_REQUEST_LIMIT + 4),
     ).output
 
 
@@ -227,22 +311,57 @@ def register(ctx: Context, pdf: Path, origin: str | None = None) -> Paper:
     return Paper(pdf, sha256_of(pdf.read_bytes()))
 
 
+def extract_checkpointed(
+    agent: Agent[Chunk, ChunkFacts], chunk: Chunk, prompt: str, context: int, directory: Path
+) -> ChunkFacts:
+    """Reuse verified extraction or atomically save a successful model run."""
+    page_range = f"{chunk.pages[0]}-{chunk.pages[-1]}"
+    prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
+    checkpoint = directory / f"pages-{page_range}-{prompt_hash}.json"
+    try:
+        facts = ChunkFacts.model_validate_json(checkpoint.read_bytes())
+    except FileNotFoundError:
+        pass
+    except ValidationError:
+        logger.warning("Ignoring invalid extraction checkpoint %s", checkpoint)
+    else:
+        print(f"Pages {page_range}: reusing saved extraction", file=sys.stderr, flush=True)
+        return facts
+
+    print(f"Pages {page_range}: extracting", file=sys.stderr, flush=True)
+    facts = extract(agent, chunk.document, chunk.pages, prompt, context=context)
+    directory.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=directory) as scratch:
+        pending = Path(scratch) / "chunk.json"
+        pending.write_text(facts.model_dump_json(), encoding="utf-8")
+        pending.replace(checkpoint)
+    print(f"Pages {page_range}: saved extraction", file=sys.stderr, flush=True)
+    return facts
+
+
 def collect_chunk_facts(
     agent: Agent[Chunk, ChunkFacts],
     pdf: Path,
     context: int,
     pages_per_chunk: int = 3,
+    *,
+    checkpoint_dir: Path | None = None,
 ) -> ChunkFacts:
     """Collect all structured facts from every PDF chunk."""
 
     collected = ChunkFacts()
 
     for chunk, prompt in pdf_chunks(pdf, pages_per_chunk):
-        # Reserve space for instructions and the model's response.
-        guard.check(INSTRUCTIONS + "\n" + prompt, context - 2048)
-
-        # Extract structured information from these pages.
-        result = extract(agent, pdf, chunk.pages, prompt, context=context)
+        try:
+            # Reserve space for instructions and the model's response.
+            guard.check(INSTRUCTIONS + "\n" + prompt, context - 2048)
+            if checkpoint_dir is None:
+                result = extract(agent, pdf, chunk.pages, prompt, context=context)
+            else:
+                result = extract_checkpointed(agent, chunk, prompt, context, checkpoint_dir)
+        except (AgentRunError, guard.PromptTooLong):
+            logger.warning("Extraction failed for %s on PDF pages %s", pdf.name, chunk.pages)
+            raise
 
         # Preserve every category.
         collected.facts.extend(result.facts)
@@ -250,6 +369,7 @@ def collect_chunk_facts(
         collected.datasets.extend(result.datasets)
         collected.training.extend(result.training)
         collected.results.extend(result.results)
+        collected.disputes.extend(result.disputes)
 
         if collected.paper_title is None and result.paper_title:
             collected.paper_title = result.paper_title.strip()
@@ -258,11 +378,29 @@ def collect_chunk_facts(
 
 
 def ingest(
-    ctx: Context, pdf: Path, agent: Agent, context: int, pages_per_chunk: int = 3, origin: str | None = None
+    ctx: Context, pdf: Path, agent: Agent, context: int, pages_per_chunk: int = 3, origin: str | None = None,
+    *, checkpoint_dir: Path | None = None,
 ) -> Ingested:
     """Extract structured facts and write supported rows."""
 
     paper = register(ctx, pdf, origin)
+
+    if checkpoint_dir is not None:
+        identity = {
+            "version": 1,
+            "pdf": paper.sha256,
+            "model": ctx.model,
+            "server": getattr(agent.model, "base_url", None),
+            "settings": agent.model_settings,
+            "context": context,
+            "lookup_request_limit": LOOKUP_REQUEST_LIMIT,
+            "claims_catalog": str(ctx.lake.config.catalog.resolve()) if ctx.lake.config else None,
+            "claims_snapshot": ctx.lake.snapshot(),
+            "instructions": extraction_instructions(ctx.root),
+            "schema": ChunkFacts.model_json_schema(),
+        }
+        key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        checkpoint_dir = checkpoint_dir / key
 
     # Extract facts from every PDF chunk.
     extracted = collect_chunk_facts(
@@ -270,6 +408,7 @@ def ingest(
         paper.pdf,
         context,
         pages_per_chunk,
+        checkpoint_dir=checkpoint_dir,
     )
 
     # Combine supported fact types.
@@ -289,6 +428,7 @@ def ingest(
 
     # Save models, datasets, training relationships, and results.
     rows.extend(write_rows(ctx, paper, facts))
+    rows.extend(write_disputes(ctx, paper.pdf, paper.sha256, extracted.disputes, rows))
 
     return Ingested(
         paper,
@@ -305,11 +445,56 @@ def check(ctx: Context, rows: list[str]) -> Checked:
     return KdbTools(ctx.root, ctx=ctx).check_pages(rows) if rows else Checked()
 
 
+def locate_result_value(tools: KdbTools, document: str, fact: ResultFact) -> list[float] | None:
+    """Verify the number and return the matched box when the result cites a table cell."""
+    if fact.cell_bbox is None:
+        # Prose may print a whole-number float as 33 or 33%.
+        numbers = re.findall(
+            r"(?<![\w.,+−-])[-+−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+            r"(?:[eE][-+−]?\d+)?(?!\w|\.\d|,\d)",
+            fact.quote,
+        )
+        if not any(float(number.replace(",", "").replace("−", "-")) == fact.value for number in numbers):
+            raise ValueError(f"Result value {fact.value} is not in the supporting quote on PDF page {fact.page}")
+        return None
+
+    text = fact.quote.strip()
+    try:
+        printed_value = float(text.removesuffix("%").replace("−", "-"))
+    except ValueError as exc:
+        raise ValueError(f"The printed cell value {text!r} is not a number") from exc
+    if printed_value != fact.value:
+        raise ValueError(f"The printed cell value {text!r} does not match {fact.value}")
+
+    candidates = tools.find_value(document, fact.page, text).boxes
+    if not candidates:
+        raise ValueError(f"Result value {text} was not found on PDF page {fact.page}")
+
+    # Accept minor rounding, then store the coordinates returned by the course matcher.
+    matches = [
+        box for box in candidates
+        if all(abs(actual - claimed) <= 1.0 for actual, claimed in zip(box, fact.cell_bbox))
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"The box for {text!r} on PDF page {fact.page} must match one value occurrence")
+    return matches[0]
+
+
 def locate_evidence(ctx: Context, paper: Paper, fact: Quote) -> dict:
     """Find the exact location of a fact's supporting quote in the PDF."""
 
-    # Search the specified page for the exact quote.
-    match = KdbTools(ctx.root).find_quote(
+    tools = KdbTools(ctx.root)
+    if isinstance(fact, ResultFact):
+        cell_bbox = locate_result_value(tools, paper.arxiv_id, fact)
+        if cell_bbox is not None:
+            return {
+                "sha256": paper.sha256,
+                "page": fact.page,
+                "bbox": cell_bbox,
+                "value": fact.quote.strip(),
+            }
+
+    match = tools.find_quote(
         paper.arxiv_id,
         fact.page,
         fact.quote,
@@ -336,17 +521,21 @@ def locate_evidence(ctx: Context, paper: Paper, fact: Quote) -> dict:
 
 def annotate_facts(ctx: Context, paper: Paper, facts: list[Quote]) -> list[dict]:
     """Highlight verified quotes and register the annotated PDF."""
-
-    if not facts:
-        return []
-
     evidence = [locate_evidence(ctx, paper, fact) for fact in facts]
+    highlight_facts(ctx, paper, list(zip(facts, evidence)))
+    return evidence
+
+
+def highlight_facts(ctx: Context, paper: Paper, facts: list[tuple[Quote, dict]]) -> None:
+    """Highlight already located evidence and register the annotated PDF."""
+    if not facts:
+        return
 
     marked = ctx.root / "annotated" / paper.pdf.name
     marked.parent.mkdir(parents=True, exist_ok=True)
 
     annotations = []
-    for fact, ev in zip(facts, evidence):
+    for fact, ev in facts:
         # Identify the subject of the extracted fact.
         label = (
             getattr(fact, "entity", None)
@@ -358,7 +547,7 @@ def annotate_facts(ctx: Context, paper: Paper, facts: list[Quote]) -> list[dict]
         annotations.append(
             (
                 fact.page,
-                fact.quote,
+                ev.get("value", fact.quote),
                 f"{type(fact).__name__}: {label}",
                 ev["bbox"],
             )
@@ -377,8 +566,6 @@ def annotate_facts(ctx: Context, paper: Paper, facts: list[Quote]) -> list[dict]
             "annotates": paper.sha256,
         },
     )
-
-    return evidence
 
 
 def write_paper_row(
@@ -463,7 +650,7 @@ def resolve_ontology_iri(
             elif key == "alt_labels":
                 reading_aliases = True
 
-        if iri and any(label.casefold() == target for label in labels):
+        if iri and (iri == name.strip() or any(label.casefold() == target for label in labels)):
             return iri
 
     raise ValueError(f"Unknown ontology term '{name}' in {folder}")
@@ -495,9 +682,13 @@ def save_rows(
         # Retrieve information already stored for this entity.
         if table == "datasets":
             existing = ctx.lake.con.execute(
-                "SELECT evidence, collection, aliases, description "
+                "SELECT evidence, aliases, collection, description "
                 "FROM datasets WHERE iri = ?",
                 [iri],
+            ).fetchone()
+        elif table == "models":
+            existing = ctx.lake.con.execute(
+                "SELECT evidence, aliases FROM models WHERE iri = ?", [iri]
             ).fetchone()
         else:
             existing = ctx.lake.con.execute(
@@ -514,40 +705,33 @@ def save_rows(
         if isinstance(previous_evidence, str):
             previous_evidence = json.loads(previous_evidence)
 
-        for ev in previous_evidence:
-            if ev not in row["evidence"]:
-                row["evidence"].append(ev)
+        merged_evidence = list(previous_evidence)
+        for ev in row["evidence"]:
+            if ev not in merged_evidence:
+                merged_evidence.append(ev)
+        row["evidence"] = merged_evidence
+
+        if table in ("models", "datasets") and "aliases" in row:
+            previous_aliases = existing[1] or []
+            if isinstance(previous_aliases, str):
+                previous_aliases = json.loads(previous_aliases)
+            aliases = list(previous_aliases)
+            known_names = {normalize_name(name) for name in [row["title"], *aliases]}
+            for alias in row["aliases"]:
+                key = normalize_name(alias)
+                if key not in known_names:
+                    aliases.append(alias)
+                    known_names.add(key)
+            row["aliases"] = aliases
 
         if table == "datasets":
             row.setdefault("collection", [])
-            row.setdefault("aliases", [])
-
-            # Preserve previously recorded collection methods.
-            previous_collection = existing[1] or []
-
+            previous_collection = existing[2] or []
             if isinstance(previous_collection, str):
                 previous_collection = json.loads(previous_collection)
-
             for method_iri in previous_collection:
                 if method_iri not in row["collection"]:
                     row["collection"].append(method_iri)
-
-            # Merge aliases without duplicates.
-            previous_aliases = existing[2] or []
-
-            if isinstance(previous_aliases, str):
-                previous_aliases = json.loads(previous_aliases)
-
-            known_names = {
-                name.casefold()
-                for name in [row["title"], *row["aliases"]]
-            }
-
-            for alias in previous_aliases:
-                if alias.casefold() not in known_names:
-                    row["aliases"].append(alias)
-                    known_names.add(alias.casefold())
-
             # Preserve the existing description.
             previous_description = existing[3]
 
@@ -579,28 +763,61 @@ def make_iri(ctx: Context, table: str, name: str) -> str:
     return ctx.iri_base + table + "/" + slug
 
 
+def entity_row(
+    ctx: Context, table: Literal["models", "datasets"], name: str, aliases: list[str],
+    labels: dict[str, set[str]], rows: dict[str, dict],
+) -> dict | None:
+    """Resolve a name and its explicit aliases before deciding whether to insert a row."""
+    names = [item.strip() for item in (name, *aliases)]
+    matches = {iri for item in names for iri in labels.get(normalize_name(item), ())}
+    if len(matches) > 1:
+        logger.warning("Skipped %s fact for %r: names match multiple rows", table, name)
+        return None
+    if matches:
+        iri = next(iter(matches))
+    elif re.search(r"[a-z0-9]", name.lower()):
+        iri = make_iri(ctx, table, name)
+    else:
+        logger.warning("Skipped %s fact for %r: unresolved name", table, name)
+        return None
+
+    if iri not in rows:
+        existing = ctx.lake.con.execute(f"SELECT title FROM {table} WHERE iri = ?", [iri]).fetchone()
+        if existing and not matches:
+            logger.warning("Skipped %s fact for %r: generated IRI belongs to another name", table, name)
+            return None
+        rows[iri] = {"iri": iri, "title": existing[0] if existing else name.strip(), "aliases": [], "evidence": []}
+    elif not matches:
+        logger.warning("Skipped %s fact for %r: generated IRI belongs to another name", table, name)
+        return None
+    row = rows[iri]
+    known = {normalize_name(item) for item in [row["title"], *row["aliases"]]}
+    for item in names:
+        key = normalize_name(item)
+        if key and key not in known:
+            row["aliases"].append(item)
+            known.add(key)
+        if key:
+            labels.setdefault(key, set()).add(iri)
+    return row
+
+
 def build_model_rows(
     ctx: Context,
     facts: list[tuple[Fact | ModelFact, dict]],
 ) -> dict[str, dict]:
     """Build model rows from facts and verified evidence."""
 
+    if not facts:
+        return {}
     models = {}
+    labels = known_entity_labels(ctx, "models", models)
 
     for fact, ev in facts:
-        name = (fact.name if isinstance(fact, ModelFact) else fact.entity).strip()
-
-        iri = make_iri(ctx, "models", name)
-
-        if iri not in models:
-            models[iri] = {
-                "iri": iri,
-                "title": name,
-                "evidence": [],
-            }
-
-        if ev not in models[iri]["evidence"]:
-            models[iri]["evidence"].append(ev)
+        name, aliases = (fact.name, fact.aliases) if isinstance(fact, ModelFact) else (fact.entity, [])
+        row = entity_row(ctx, "models", name, aliases, labels, models)
+        if row is not None and ev not in row["evidence"]:
+            row["evidence"].append(ev)
 
     return models
 
@@ -612,31 +829,17 @@ def build_dataset_rows(
 ) -> dict[str, dict]:
     """Build dataset rows with metadata and verified evidence."""
 
+    if not facts:
+        return {}
     datasets = {}
+    labels = known_entity_labels(ctx, "datasets", datasets)
     ontology_root = ctx.root / "ontology"
 
     for fact, ev in facts:
-        name = fact.name.strip()
-        iri = make_iri(ctx, "datasets", name)
-
-        if iri not in datasets:
-            datasets[iri] = {
-                "iri": iri,
-                "title": name,
-                "aliases": [],
-                "collection": [],
-                "evidence": [],
-            }
-
-        row = datasets[iri]
-
-        # Preserve alternative names without duplicates.
-        for alias in fact.aliases:
-            alias = alias.strip()
-            if alias and alias.casefold() not in {
-                value.casefold() for value in [name, *row["aliases"]]
-            }:
-                row["aliases"].append(alias)
+        row = entity_row(ctx, "datasets", fact.name, fact.aliases, labels, datasets)
+        if row is None:
+            continue
+        row.setdefault("collection", [])
 
         # Store a description when supported by the evidence.
         if fact.description and not row.get("description"):
@@ -644,11 +847,11 @@ def build_dataset_rows(
 
         # Resolve collection methods to ontology Term IRIs.
         for method in fact.collection:
-            method_iri = resolve_ontology_iri(
-                ontology_root,
-                "vla-datasets/collection",
-                method,
-            )
+            try:
+                method_iri = resolve_ontology_iri(ontology_root, "vla-datasets/collection", method)
+            except ValueError:
+                logger.warning("Skipped collection method %r for dataset %r: unresolved ontology term", method, fact.name)
+                continue
 
             if method_iri not in row["collection"]:
                 row["collection"].append(method_iri)
@@ -657,39 +860,80 @@ def build_dataset_rows(
         if ev not in row["evidence"]:
             row["evidence"].append(ev)
 
+    for iri, row in list(datasets.items()):
+        if row["collection"]:
+            continue
+        existing = ctx.lake.con.execute(
+            "SELECT collection FROM datasets WHERE iri = ?", [iri]
+        ).fetchone()
+        collection = existing[0] if existing else None
+        if isinstance(collection, str):
+            collection = json.loads(collection)
+        if collection:
+            continue
+        logger.warning("Skipped dataset %r: no supported collection method", row["title"])
+        del datasets[iri]
+
     return datasets
 
 
 
 def build_training_rows(
     ctx: Context,
+    paper: Paper,
     facts: list[tuple[TrainingFact, dict]],
+    pending_models: dict[str, dict],
+    pending_datasets: dict[str, dict],
+    new_model_facts: list[tuple[Quote, dict]],
 ) -> dict[str, dict]:
     """Build model-dataset training relationships."""
 
+    if not facts:
+        return {}
+
+    model_labels = known_entity_labels(ctx, "models", pending_models)
+    model_iris = {iri for matches in model_labels.values() for iri in matches}
+    dataset_labels = known_entity_labels(ctx, "datasets", pending_datasets)
     rows = {}
 
     for fact, evidence in facts:
-        model = make_iri(ctx, "models", fact.model)
-        dataset = make_iri(ctx, "datasets", fact.dataset)
+        models = model_labels.get(normalize_name(fact.model), set())
+        datasets = dataset_labels.get(normalize_name(fact.dataset), set())
+        roles = training_roles(ctx.root, fact.role)
+        if len(datasets) != 1:
+            problem = "dataset is ambiguous" if datasets else "dataset row is missing"
+        elif len(models) > 1:
+            problem = "model is ambiguous"
+        elif len(roles) != 1:
+            problem = f"training role {fact.role!r} could not be resolved"
+        else:
+            problem = None
+        if problem:
+            logger.warning("Skipped training link on page %s (%s → %s): %s", fact.page, fact.model, fact.dataset, problem)
+            continue
 
-        # Resolve the training role if one was reported.
-        role = None
-        if fact.role:
-            for folder in ("datasets/roles", "vla-datasets/roles"):
-                try:
-                    role = resolve_ontology_iri(ctx.root / "ontology", folder, fact.role)
-                    break
-                except ValueError:
-                    continue
-
-            if role is None:
-                raise ValueError(f"Unknown training role: {fact.role}")
+        model = next(iter(models), None)
+        dataset = next(iter(datasets))
+        role = next(iter(roles))
+        if model is None and re.search(r"[a-z0-9]", fact.model.lower()):
+            candidate = make_iri(ctx, "models", fact.model)
+            if candidate not in model_iris and add_model_from_evidence(
+                paper, fact.model, candidate, evidence, pending_models, new_model_facts
+            ):
+                model = candidate
+                model_iris.add(model)
+                model_labels.setdefault(normalize_name(fact.model), set()).add(model)
+        if model is None:
+            logger.warning(
+                "Skipped training link on page %s (%s → %s): model name could not be verified",
+                fact.page, fact.model, fact.dataset,
+            )
+            continue
 
         # Give each relationship a consistent identifier.
         model_id = model.rsplit("/", 1)[-1]
         dataset_id = dataset.rsplit("/", 1)[-1]
-        role_id = role.rsplit("/", 1)[-1] if role else "unspecified"
+        role_id = role.rsplit("/", 1)[-1]
 
         iri = ctx.iri_base + f"trained_on/{model_id}--{dataset_id}--{role_id}"
 
@@ -698,11 +942,9 @@ def build_training_rows(
                 "iri": iri,
                 "model": model,
                 "dataset": dataset,
+                "role": role,
                 "evidence": [],
             }
-
-            if role:
-                rows[iri]["role"] = role
 
         if evidence not in rows[iri]["evidence"]:
             rows[iri]["evidence"].append(evidence)
@@ -710,12 +952,112 @@ def build_training_rows(
     return rows
 
 
+def training_roles(root: Path, label: str | None) -> set[str]:
+    if not label:
+        return set()
+    roles = set()
+    for folder in ("datasets/roles", "vla-datasets/roles"):
+        try:
+            roles.add(resolve_ontology_iri(root / "ontology", folder, label))
+        except ValueError:
+            continue
+    return roles
+
+
+def known_entity_labels(
+    ctx: Context, table: Literal["models", "datasets"], pending_rows: dict[str, dict]
+) -> dict[str, set[str]]:
+    records = ctx.lake.con.execute(f"SELECT iri, title, aliases FROM {table}").fetchall()
+    records.extend((iri, row["title"], row.get("aliases")) for iri, row in pending_rows.items())
+
+    labels: dict[str, set[str]] = {}
+    for iri, title, aliases in records:
+        if isinstance(aliases, str):
+            aliases = json.loads(aliases)
+        for name in (title, *(aliases or [])):
+            key = normalize_name(name)
+            if key:
+                labels.setdefault(key, set()).add(iri)
+    return labels
+
+
+def resolve_result_model_iri(ctx: Context, name: str, labels: dict[str, set[str]]) -> str | None:
+    key = " ".join(name.casefold().split())
+    candidates = [key]
+    if key.endswith("(ours)"):
+        label = key.removesuffix("(ours)").rstrip()
+        candidates.append(label)
+        # Try the longest known name before a parenthesized table configuration.
+        candidates.extend(
+            label[:index].rstrip()
+            for index in range(len(label) - 1, -1, -1)
+            if label[index] == "("
+        )
+
+    for candidate in candidates:
+        matches = labels.get(normalize_name(candidate))
+        if matches:
+            return next(iter(matches)) if len(matches) == 1 else None
+    return make_iri(ctx, "models", name) if re.search(r"[a-z0-9]", key) else None
+
+
+def locate_result_model(paper: Paper, name: str, result_evidence: dict) -> dict | None:
+    """Find a model name in a result's quote or to the left of its value on the same row."""
+    page_number = result_evidence["page"]
+    result_box = result_evidence["bbox"]
+    with pdfplumber.open(paper.pdf) as doc:
+        page = doc.pages[page_number - 1]
+        boxes = find_pdf_boxes(page, name)
+        if "value" in result_evidence:
+            left, bottom, _, top = result_box
+            middle = (bottom + top) / 2
+            matches = []
+            for box in boxes:
+                if box[2] > left or not box[1] - 1 <= middle <= box[3] + 1:
+                    continue
+                if left - box[2] > 0.2:
+                    between = page.crop((box[2] + 0.1, page.height - top, left - 0.1, page.height - bottom))
+                    text = re.sub(r"\[[\d,\s–-]+\]", "", between.extract_text() or "")
+                    # Reject a partial name if more text appears before the numeric columns.
+                    if not re.fullmatch(r"[\d\s.,%±+–—−*†‡()/-]*", text):
+                        continue
+                matches.append(box)
+        else:
+            matches = [box for box in boxes if inside(box, result_box)]
+
+    if len(matches) != 1:
+        return None
+    return {"sha256": paper.sha256, "page": page_number, "bbox": matches[0], "quote": name}
+
+
+def add_model_from_evidence(
+    paper: Paper, name: str, iri: str, source: dict, models: dict[str, dict], highlights: list[tuple[Quote, dict]],
+) -> bool:
+    name = name.strip()
+    if normalize_name(name) in {"ours", "ourmodel", "ourmethod", "ourbestmodel", "thiswork", "proposedmodel"}:
+        return False
+    evidence = locate_result_model(paper, name, source)
+    if evidence is None:
+        return False
+    models[iri] = {"iri": iri, "title": name, "evidence": [evidence]}
+    highlights.append((ModelFact(name=name, quote=name, page=source["page"]), evidence))
+    return True
+
+
 def build_result_rows(
     ctx: Context,
+    paper: Paper,
     facts: list[tuple[ResultFact, dict]],
+    pending_models: dict[str, dict],
+    new_model_facts: list[tuple[Quote, dict]],
 ) -> dict[str, dict]:
     """Build experimental result rows with verified evidence."""
 
+    if not facts:
+        return {}
+
+    labels = known_entity_labels(ctx, "models", pending_models)
+    model_iris = {iri for matches in labels.values() for iri in matches}
     rows = {}
 
     folders = {
@@ -727,7 +1069,38 @@ def build_result_rows(
     }
 
     for fact, evidence in facts:
-        model_iri = make_iri(ctx, "models", fact.model)
+        fields = {vla(key): value for key, value in fact.model_dump().items()}
+        issues = [f"missing {key}" for key in missing_conditions(fields)]
+        conditions = {}
+        for field, folder in folders.items():
+            label = getattr(fact, field)
+            if label:
+                try:
+                    conditions[field] = resolve_ontology_iri(ctx.root / "ontology", folder, label)
+                except ValueError:
+                    issues.append(f"unmapped {field} {label!r}")
+
+        if issues:
+            logger.warning(
+                "Skipped result on page %s (%s, %s): %s",
+                fact.page, fact.model, fact.value, ", ".join(issues),
+            )
+            continue
+
+        name = fact.model.strip()
+        model_iri = resolve_result_model_iri(ctx, name, labels)
+        if model_iri is None:
+            logger.warning("Skipped result on page %s (%s, %s): unresolved model", fact.page, fact.model, fact.value)
+            continue
+        if model_iri not in model_iris:
+            if not add_model_from_evidence(paper, name, model_iri, evidence, pending_models, new_model_facts):
+                logger.warning(
+                    "Skipped result on page %s (%s, %s): model label could not be verified",
+                    fact.page, fact.model, fact.value,
+                )
+                continue
+            model_iris.add(model_iri)
+            labels[normalize_name(name)] = {model_iri}
 
         # Distinguish results even when the same model
         # reports several measurements on one benchmark.
@@ -754,18 +1127,8 @@ def build_result_rows(
             "value": fact.value,
             "metric": fact.metric,
             "evidence": [evidence],
+            **conditions,
         }
-
-        # Add only experimental conditions reported in the paper.
-        for field, folder in folders.items():
-            name = getattr(fact, field)
-
-            if name:
-                row[field] = resolve_ontology_iri(
-                    ctx.root / "ontology",
-                    folder,
-                    name,
-                )
 
         if fact.trials is not None:
             row["trials"] = fact.trials
@@ -801,24 +1164,7 @@ def write_rows(
 
         raise NotImplementedError(f"Unsupported fact type: {type(fact).__name__}")
 
-    # Verify that every reported numerical result appears on its cited PDF page.
-    tools = KdbTools(ctx.root)
-
-    for fact in facts:
-        if isinstance(fact, ResultFact):
-            value = str(fact.value)
-
-            match = tools.find_value(
-                paper.arxiv_id,
-                fact.page,
-                value,
-            )
-
-            if not match.boxes:
-                raise ValueError(f"Result value {value} was not found on PDF page {fact.page}")
-
-    # Verify and highlight evidence once.
-    evidence = annotate_facts(ctx, paper, facts)
+    grounded_facts = [(fact, locate_evidence(ctx, paper, fact)) for fact in facts]
 
     # Organize facts by type.
     model_facts = []
@@ -826,7 +1172,7 @@ def write_rows(
     training_facts = []
     result_facts = []
 
-    for fact, ev in zip(facts, evidence):
+    for fact, ev in grounded_facts:
         if isinstance(fact, ResultFact):
             result_facts.append((fact, ev))
         elif isinstance(fact, TrainingFact):
@@ -839,8 +1185,10 @@ def write_rows(
     # Build rows for each table.
     models = build_model_rows(ctx, model_facts)
     datasets = build_dataset_rows(ctx, dataset_facts)
-    training = build_training_rows(ctx, training_facts)
-    results = build_result_rows(ctx, result_facts)
+    new_model_facts = []
+    results = build_result_rows(ctx, paper, result_facts, models, new_model_facts)
+    training = build_training_rows(ctx, paper, training_facts, models, datasets, new_model_facts)
+    highlight_facts(ctx, paper, [*grounded_facts, *new_model_facts])
 
     # Save all rows using the shared helper.
     written = []

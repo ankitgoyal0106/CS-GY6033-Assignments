@@ -31,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     i = sub.add_parser("ingest", help="add one paper to the lake")
     i.add_argument("pdf", type=Path)
     i.add_argument("--origin", help="where the PDF came from; default: its arXiv page")
+    i.add_argument("--checkpoint-dir", type=Path, help="save and resume completed PDF extraction chunks here")
     a = sub.add_parser("ask", help="answer a question from the lake")
     a.add_argument("question")
     a.add_argument("--show", action="store_true", help="show each cited region with its highlight")
@@ -58,7 +59,8 @@ def main(argv: list[str] | None = None) -> int:
             guard.check(args.question, cfg.context)
             ctx = KL.open_context(toml, root, model=cfg.model)
             try:
-                out = ask.answer(ask.make_agent(config.model_from(cfg), config.settings_from(cfg)), ctx, args.question)
+                agent = ask.make_agent(config.model_from(cfg), config.settings_from(cfg))
+                out = ask.answer(agent, ctx, args.question, context=cfg.context)
             finally:
                 ctx.lake.close()
             print(out.model_dump_json(indent=1))  # yours: print each claim with its paper, page and quote
@@ -81,10 +83,12 @@ def main(argv: list[str] | None = None) -> int:
 
 def _ingest(toml: Path, root: Path, args) -> int:
     cfg = config.load(toml)
-    agent = ingest.make_agent(config.model_from(cfg), root, config.settings_from(cfg))
     ctx = KL.open_context(toml, root, model=cfg.model)
     try:
-        done = ingest.ingest(ctx, args.pdf, agent, cfg.context, origin=args.origin)
+        agent = ingest.make_agent(config.model_from(cfg), root, config.settings_from(cfg), lake_ctx=ctx)
+        done = ingest.ingest(
+            ctx, args.pdf, agent, cfg.context, origin=args.origin, checkpoint_dir=args.checkpoint_dir
+        )
     finally:
         ctx.lake.close()
     print(f"{len(done.facts)} facts, {len(done.rows)} rows written")
