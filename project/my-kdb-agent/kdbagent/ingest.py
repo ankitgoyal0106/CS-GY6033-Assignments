@@ -141,9 +141,9 @@ Extract information into these categories:
    including the dataset's training role when reported.
 
 4. results:
-   Numerical experimental results, including the model,
-   value, metric, benchmark, task, suite, embodiment,
-   perturbation, and trial count when reported.
+   Candidates for numerical experimental results, including the model,
+   value, metric, exact evidence location, and any reported conditions.
+   Look for scores in results tables, including appendix tables, and in prose.
 
 5. disputes:
    Only when the paper explicitly corrects or challenges an earlier statement, use
@@ -163,14 +163,19 @@ EVIDENCE RULES:
   Submit the structured output as soon as you have the evidence. If lookup tools become
   unavailable, use the evidence already in the conversation and omit unsupported items.
 - For a result in prose, quote the supporting sentence.
-- For a result in a PDF table, set quote to the exact printed value and cell_bbox to the matching box.
+- For a result in a PDF table, set quote to the exact printed score and cell_bbox to its matching box.
+  If the cell gives a score with uncertainty, quote only the numeric point estimate.
 - When a value appears more than once, choose the box for the result's actual row and column. Omit the result if you cannot identify the cell.
 - Never invent missing information.
 - Leave optional fields empty when unsupported.
 - For a result's task, use the robot activity or skill established by the table caption,
   evaluation setup, or suite description in the supplied pages.
-- Each result needs a task, benchmark, suite, and embodiment. Choose the seeded labels supported
-  by the paper. Use perturbation only when applicable. Omit results with unresolved required conditions.
+- Capture the model, metric, score, and its evidence before resolving conditions. Keep that
+  result candidate when a task, benchmark, suite, embodiment, or trial count is unresolved.
+  Report conditions supported by the text, using a seeded label when it matches and an exact
+  printed label for an unseeded condition. Leave unknown conditions empty. The writer will
+  report unresolved conditions and save only candidates that meet the result requirements.
+- Use perturbation only when applicable.
 - For each result, set trials_reported to true with the stated count, or false with trials empty
   when the evaluation does not report a count. Never invent the count.
 - Use aliases only when the paper identifies them as names for the same entity.
@@ -1231,7 +1236,13 @@ def write_rows(
     new_model_facts = []
     results = build_result_rows(ctx, paper, result_facts, models, new_model_facts)
     training = build_training_rows(ctx, paper, training_facts, models, datasets, new_model_facts)
-    highlight_facts(ctx, paper, [*grounded_facts, *new_model_facts])
+    saved_result_evidence = [evidence for row in results.values() for evidence in row["evidence"]]
+    highlights = [
+        (fact, evidence)
+        for fact, evidence in grounded_facts
+        if not isinstance(fact, ResultFact) or evidence in saved_result_evidence
+    ]
+    highlight_facts(ctx, paper, [*highlights, *new_model_facts])
 
     # Save all rows using the shared helper.
     written = []

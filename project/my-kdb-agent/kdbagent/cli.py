@@ -92,6 +92,9 @@ def _ingest(toml: Path, root: Path, args) -> int:
     finally:
         ctx.lake.close()
     print(f"{len(done.facts)} facts, {len(done.rows)} rows written")
+    candidates = sum(isinstance(fact, ingest.ResultFact) for fact in done.facts)
+    result_rows = sum(path.startswith("results/") for path in done.rows)
+    print(f"Results: {candidates} candidates, {result_rows} rows written")
     for problem in done.checked.errors + done.checked.warnings:
         print(f"{problem.level} {problem.rule} {problem.path}: {problem.message}")
     return 1 if done.checked.errors else 0

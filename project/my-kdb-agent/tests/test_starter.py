@@ -636,6 +636,7 @@ def test_kdb_ingest_cli_succeeds(initialized, paper, monkeypatch, capsys):
 
     assert "1 facts" in output
     assert "1 rows written" in output
+    assert "Results: 0 candidates, 0 rows written" in output
 
 
 # --- ask ---
@@ -1470,6 +1471,74 @@ def test_ingest_structured_result(ctx, paper, caplog):
     assert saved == [(53.7, "success rate")]
     assert done.checked.errors == []
     assert done.checked.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("paper_id", "page", "model_name", "value", "quote", "bbox", "conditions", "skip_reason"),
+    [
+        (
+            "2307.15818", 9, "RT-2-PaLI-3B", 90, "90", [472.45, 693.93, 481.71, 701.9],
+            {"benchmark": "Language-Table", "suite": "Language-Table", "task": "Pushing"},
+            "unmapped benchmark 'Language-Table'",
+        ),
+        (
+            "2405.12213", 7, "Octo", 70, "70%", [175.76, 696.61, 190.61, 704.03],
+            {"suite": "Berkeley Insertion", "trials": 20, "trials_reported": True},
+            "unmapped suite 'Berkeley Insertion'",
+        ),
+        (
+            "2503.19757", 5, "Dita", 83.7, "83.7%", [132.33, 597.88, 156.99, 606.84],
+            {
+                "benchmark": "SIMPLER", "suite": "SIMPLER", "task": "Pick and place",
+                "embodiment": "Google Robot", "trials_reported": False,
+            },
+            None,
+        ),
+    ],
+)
+def test_keeps_grounded_score_candidates_without_saving_unresolved_rows(
+    ctx, tmp_path, caplog, paper_id, page, model_name, value, quote, bbox, conditions, skip_reason,
+):
+    source = STARTER / "kdb" / "papers" / f"{paper_id}.pdf"
+    if not source.is_file():
+        pytest.skip("requires the course-pinned PDF")
+    pdf = ctx.root / "papers" / source.name
+    shutil.copyfile(source, pdf)
+    shutil.copytree(
+        STARTER / "kdb" / "ontology" / "robotics",
+        ctx.root / "ontology" / "robotics",
+        dirs_exist_ok=True,
+    )
+    payload = {"results": [{
+        "model": model_name, "metric": "success rate", "value": value,
+        "quote": quote, "page": page, "cell_bbox": bbox, **conditions,
+    }]}
+    if skip_reason is None:
+        payload["models"] = [{"name": model_name, "quote": model_name, "page": page}]
+
+    def respond(messages, info):
+        assert "result candidate when a task, benchmark, suite, embodiment, or trial count is unresolved" in (
+            info.instructions or ""
+        )
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, payload)])
+
+    paper = ingest.register(ctx, pdf)
+    agent = ingest.make_agent(FunctionModel(respond), root=ctx.root)
+    chunk, prompt = next((chunk, text) for chunk, text in ingest.pdf_chunks(pdf) if page in chunk.pages)
+    checkpoint = tmp_path / "checkpoints"
+    facts = ingest.extract_checkpointed(agent, chunk, prompt, 32768, checkpoint)
+    saved = ingest.ChunkFacts.model_validate_json(next(checkpoint.glob("*.json")).read_bytes())
+    assert [(result.value, result.cell_bbox) for result in saved.results] == [(value, bbox)]
+
+    written = ingest.write_rows(ctx, paper, [*facts.models, *facts.results])
+    rows = ctx.lake.con.execute("SELECT value FROM results").fetchall()
+    if skip_reason is not None:
+        assert skip_reason in caplog.text
+        assert rows == []
+        assert not (ctx.root / "annotated" / pdf.name).exists()
+    else:
+        assert rows == [(value,)]
+        assert not ingest.check(ctx, written).errors
 
 
 def test_write_rows_structured_dataset(ctx, paper):
