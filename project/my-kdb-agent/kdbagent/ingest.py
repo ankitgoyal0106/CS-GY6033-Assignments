@@ -23,12 +23,12 @@ import pdfplumber
 from kdb_tools import guard
 from kdb_tools.actions import Context
 from kdb_tools.actions.objects import RegisterMedia
-from kdb_tools.agent import Chunk, Quote, extraction_agent, pdf_chunks
+from kdb_tools.agent import Chunk, Quote, extraction_agent, pdf_chunks, toolset
 from kdb_tools.bundle import read_page
 from kdb_tools.locate import find_quote as find_pdf_boxes
 from kdb_tools.locate import inside
 from kdb_tools.media import sha256_of
-from kdb_tools.tools import Checked, KdbTools
+from kdb_tools.tools import Checked, KdbTools, Match
 from kdb_tools.validate import normalize_name
 from physical_ai_kdb.rules import missing_conditions, vla
 from pydantic import BaseModel, Field, ValidationError
@@ -223,13 +223,24 @@ def extraction_instructions(root: Path | None) -> str:
     return instructions
 
 
+def lookup_chunk_pdf(chunk: Chunk, page: int, text: str) -> Match:
+    """Look up evidence in the current PDF and report misses as tool results."""
+    if page < 1 or page not in chunk.pages:
+        return Match(False, note=f"Page {page} is outside this chunk. Use one of {chunk.pages}.")
+    with pdfplumber.open(chunk.document) as doc:
+        boxes = find_pdf_boxes(doc.pages[page - 1], text)
+    if not boxes:
+        return Match(False, note=f"No exact match on PDF page {page}. Copy the evidence from the current chunk.")
+    return Match(True, boxes=boxes)
+
+
 def make_agent(
     model, root: Path | None = None, settings: dict | None = None, *, lake_ctx: Context | None = None
 ) -> Agent[Chunk, ChunkFacts]:
     """The chunk agent. Given the kDB root, it can look up PDF evidence with tools."""
     settings = dict(settings or {})
     settings.setdefault("max_tokens", 8192)
-    agent = extraction_agent(model, ChunkFacts, extraction_instructions(root), root=root, settings=settings)
+    agent = extraction_agent(model, ChunkFacts, extraction_instructions(root), settings=settings)
     if lake_ctx is not None:
         @agent.tool
         def find_prior_claims(
@@ -240,6 +251,21 @@ def make_agent(
 
     if root is not None:
         tools = KdbTools(root)
+        other_tools = toolset(root).filtered(lambda _ctx, tool: tool.name not in {"find_quote", "find_value"})
+
+        @agent.toolset(per_run_step=False)
+        def library_tools(_ctx: RunContext[Chunk]):
+            return other_tools
+
+        @agent.tool
+        def find_quote(ctx: RunContext[Chunk], page: int, text: str) -> Match:
+            """Find a quote on a 1-indexed page of the current PDF chunk."""
+            return lookup_chunk_pdf(ctx.deps, page, text)
+
+        @agent.tool
+        def find_value(ctx: RunContext[Chunk], page: int, value: str) -> Match:
+            """Find an exact table value on a 1-indexed page of the current PDF chunk."""
+            return lookup_chunk_pdf(ctx.deps, page, value)
 
         @agent.tool
         def find_pdf_values(

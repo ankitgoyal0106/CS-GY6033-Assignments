@@ -321,9 +321,28 @@ def test_ingest_retries_unsupported_legacy_fact_kinds(paper):
 
 
 def test_the_ingest_agent_can_look_quotes_up_itself(paper):
-    agent = ingest.make_agent(scripted({"facts": []})[0], root=paper.parents[1])
-    names = {name for ts in agent.toolsets for name in getattr(ts, "tools", {})}
-    assert {"find_quote", "find_value", "find_cell", "check_pages"} <= names
+    calls = []
+
+    def respond(messages, info):
+        names = {tool.name for tool in info.function_tools}
+        assert {"find_quote", "find_value", "find_cell", "check_pages"} <= names
+        calls.append(1)
+        if len(calls) > 1:
+            result = next(part.content for part in messages[-1].parts if isinstance(part, ToolReturnPart))
+            if len(calls) <= 4:
+                assert not result.found and "outside this chunk" in result.note
+            else:
+                assert result.found
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
+                    "models": [{"name": "OpenVLA", "quote": QUOTE, "page": 1}],
+                })])
+        page = 37 if len(calls) <= 3 else 1
+        return ModelResponse(parts=[ToolCallPart("find_quote", {"page": page, "text": QUOTE})])
+
+    agent = ingest.make_agent(FunctionModel(respond), root=paper.parents[1])
+    facts = ingest.extract(agent, paper, [1], "Find grounded facts.")
+    assert [fact.quote for fact in facts.models] == [QUOTE]
+    assert len(calls) == 5
 
 
 def test_ingest_ends_lookup_phase_and_retries_final_output(paper):
