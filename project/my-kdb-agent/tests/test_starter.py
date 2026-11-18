@@ -1073,6 +1073,29 @@ def test_structured_extraction_schema():
     assert extracted.training == []
 
 
+def test_ingest_warns_when_a_results_table_yields_no_scores(paper, caplog):
+    doc = FPDF(unit="pt", format="letter")
+    doc.add_page()
+    doc.set_font("Helvetica", size=10)
+    doc.text(72, 100, "Table 1: Evaluation results by suite")
+    doc.text(72, 120, "Model       Success rate")
+    doc.text(72, 140, "OpenVLA     53.7")
+    doc.add_page()
+    doc.set_font("Helvetica", size=10)
+    doc.text(72, 100, "Table 2: Training datasets")
+    doc.text(72, 120, "See Table 3.")
+    doc.text(72, 140, "Results are summarized later.")
+    doc.output(str(paper))
+
+    agent = ingest.make_agent(scripted({})[0])
+    collected = ingest.collect_chunk_facts(agent, paper, context=32768)
+
+    assert not collected.results
+    assert [record.getMessage() for record in caplog.records] == [
+        f"{paper.name} page 1: possible results table yielded no extracted scores"
+    ]
+
+
 def test_collect_chunk_facts(paper):
     response = {
         "models": [

@@ -17,13 +17,13 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Literal
+from typing import Annotated, Iterator, Literal
 
 import pdfplumber
 from kdb_tools import guard
 from kdb_tools.actions import Context
 from kdb_tools.actions.objects import RegisterMedia
-from kdb_tools.agent import Chunk, Quote, extraction_agent, pdf_chunks, toolset
+from kdb_tools.agent import Chunk, Quote, extraction_agent, toolset
 from kdb_tools.bundle import read_page
 from kdb_tools.locate import find_quote as find_pdf_boxes
 from kdb_tools.locate import inside
@@ -48,6 +48,10 @@ from .request_guard import request_size_guard
 
 logger = logging.getLogger(__name__)
 LOOKUP_REQUEST_LIMIT = 8
+RESULT_TABLE_CAPTION = re.compile(
+    r"\bTable[ \t]+[A-Z]?\d+[ \t]*[:.][ \t]*[^\n]*\b(?:results?|performance|success rates?|accuracy)\b",
+    re.IGNORECASE,
+)
 
 
 class Fact(Quote):
@@ -365,6 +369,16 @@ def extract_checkpointed(
     return facts
 
 
+def pdf_chunks(pdf: Path, pages_per_chunk: int = 3) -> Iterator[tuple[Chunk, str]]:
+    """Keep word spaces in tightly typeset PDFs and retain the source page numbers."""
+    with pdfplumber.open(pdf) as document:
+        texts = [page.extract_text(x_tolerance=1) or "" for page in document.pages]
+    for start in range(0, len(texts), pages_per_chunk):
+        pages = list(range(start + 1, min(start + pages_per_chunk, len(texts)) + 1))
+        prompt = "\n".join(f"=== page {page} ===\n{texts[page - 1]}" for page in pages)
+        yield Chunk(pdf, pages), prompt
+
+
 def collect_chunk_facts(
     agent: Agent[Chunk, ChunkFacts],
     pdf: Path,
@@ -388,6 +402,16 @@ def collect_chunk_facts(
         except (AgentRunError, guard.PromptTooLong):
             logger.warning("Extraction failed for %s on PDF pages %s", pdf.name, chunk.pages)
             raise
+
+        # Flag likely tables whose scores never reached the writer.
+        result_pages = {fact.page for fact in result.results}
+        page_texts = re.split(r"(?m)^=== page \d+ ===\n", prompt)[1:]
+        for page, text in zip(chunk.pages, page_texts):
+            if page not in result_pages and RESULT_TABLE_CAPTION.search(text):
+                logger.warning(
+                    "%s page %s: possible results table yielded no extracted scores",
+                    pdf.name, page,
+                )
 
         # Preserve every category.
         collected.facts.extend(result.facts)
