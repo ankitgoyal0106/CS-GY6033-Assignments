@@ -10,9 +10,10 @@ import shutil
 from pathlib import Path
 
 import pytest
+import yaml
 from fpdf import FPDF
 from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.messages import ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from kdb_tools import config, guard
@@ -1097,6 +1098,85 @@ def test_ingest_warns_when_a_results_table_yields_no_scores(paper, caplog):
     ]
 
 
+def test_tinyvla_table_rows_use_preceding_setup_and_extended_terms(ctx):
+    source = STARTER / "kdb" / "papers" / "2409.12514.pdf"
+    if not source.is_file():
+        pytest.skip("requires the course-pinned TinyVLA PDF")
+    pdf = ctx.root / "papers" / source.name
+    shutil.copyfile(source, pdf)
+    shutil.copytree(
+        STARTER / "kdb" / "ontology" / "robotics",
+        ctx.root / "ontology" / "robotics",
+        dirs_exist_ok=True,
+    )
+    paper = ingest.register(ctx, pdf)
+    spec_path = STARTER / "ontology_specs" / "tinyvla.yaml"
+    spec = yaml.safe_load(spec_path.read_text())
+    report = Report("seed")
+    report.extra.update(written=[], terms=0, types=0)
+    seed_action(ctx, str(spec_path), spec, report)
+    assert not report.errors
+
+    benchmark = "TinyVLA real-robot evaluation"
+    suite = "TinyVLA single-arm tasks"
+    cells = [
+        ("Pick and place", 90.0, [286.22, 617.43, 299.64, 625.1]),
+        ("Stacking", 98.3, [380.85, 617.43, 394.26, 625.1]),
+        ("CloseDrawer", 96.7, [430.61, 617.43, 444.02, 625.1]),
+        ("FlipMug", 98.3, [333.72, 617.43, 347.13, 625.1]),
+        ("OpenBox", 86.7, [479.8, 617.43, 493.21, 625.1]),
+    ]
+
+    def respond(messages, info):
+        instructions = info.instructions or ""
+        assert benchmark in instructions and suite in instructions
+        prompt = next(
+            part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)
+        )
+        context, active = prompt.split("=== page 4 ===", 1)
+        assert "Preceding page 3 (context only)" in context
+        assert "Franka Panda" in context
+        assert "TABLE II" in active and "20 trials" in active
+        payload = {
+            "models": [{"name": "TinyVLA-H", "quote": "TinyVLA-H", "page": 4}],
+            "results": [{
+                "model": "TinyVLA-H", "metric": "success rate", "page": 4,
+                "task": task, "value": value, "quote": str(value), "cell_bbox": bbox,
+                "suite": suite, "embodiment": "Franka Panda",
+                "trials": 20, "trials_reported": True,
+            } for task, value, bbox in cells],
+        }
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, payload)])
+
+    agent = ingest.make_agent(FunctionModel(respond), root=ctx.root)
+    chunk, prompt = next((chunk, prompt) for chunk, prompt in ingest.pdf_chunks(pdf) if 4 in chunk.pages)
+    assert chunk.pages == [4, 5, 6]
+    facts = ingest.extract(agent, pdf, chunk.pages, prompt)
+    written = ingest.write_rows(ctx, paper, [*facts.models, *facts.results])
+    rows = ctx.lake.con.execute(
+        "SELECT value, task, benchmark, suite, embodiment, trials FROM results"
+    ).fetchall()
+    base = spec["base_iri"]
+    assert set(rows) == {
+        (value, task, base + "benchmarks/tinyvla-real-robot-evaluation",
+         base + "benchmarks/tinyvla-single-arm-tasks", ROBOTICS + "embodiments/franka-panda", 20)
+        for value, task in [
+            (86.7, base + "tasks/box-lid-opening"),
+            (90.0, ROBOTICS + "tasks/pick-and-place"),
+            (96.7, ROBOTICS + "tasks/articulated-object-manipulation"),
+            (98.3, ROBOTICS + "tasks/stacking"),
+            (98.3, base + "tasks/mug-uprighting"),
+        ]
+    }
+    assert len(rows) == 5
+    assert not ingest.check(ctx, written).errors
+
+    # An explicit benchmark and an inferred benchmark identify the same observation.
+    explicit = [fact.model_copy(update={"benchmark": benchmark}) for fact in facts.results]
+    assert ingest.write_rows(ctx, paper, explicit) == [row for row in written if row.startswith("results/")]
+    assert ctx.lake.con.execute("SELECT count(*) FROM results").fetchone() == (5,)
+
+
 def test_collect_chunk_facts(paper):
     response = {
         "models": [
@@ -1487,6 +1567,23 @@ def test_ingest_structured_result(ctx, paper, caplog):
             "unmapped suite 'Berkeley Insertion'",
         ),
         (
+            "2502.19645", 6, "OpenVLA-OFT", 94.5, "94.5", [448.52, 365.44, 462.01, 373.15],
+            {
+                "suite": "LIBERO-Long", "task": "Long-horizon manipulation",
+                "embodiment": "Franka Emika Panda", "trials": 500, "trials_reported": True,
+            },
+            None,
+        ),
+        (
+            "2112.03227", 6, "MCIL", 53.9,
+            "We observe that the baseline with images of the static camera achieves a success rate of 53.9% "
+            "for the MTLC evaluation setting, when training and testing the 34 manipulation tasks "
+            "on the same environment.",
+            None,
+            {"benchmark": "CALVIN", "suite": "CALVIN", "task": "Robot manipulation", "trials": 340},
+            "missing embodiment",
+        ),
+        (
             "2503.19757", 5, "Dita", 83.7, "83.7%", [132.33, 597.88, 156.99, 606.84],
             {
                 "benchmark": "SIMPLER", "suite": "SIMPLER", "task": "Pick and place",
@@ -1538,7 +1635,32 @@ def test_keeps_grounded_score_candidates_without_saving_unresolved_rows(
         assert not (ctx.root / "annotated" / pdf.name).exists()
     else:
         assert rows == [(value,)]
+        if paper_id == "2502.19645":
+            assert ctx.lake.con.execute("SELECT benchmark FROM results").fetchone() == (
+                ROBOTICS + "benchmarks/libero",
+            )
         assert not ingest.check(ctx, written).errors
+
+
+def test_suite_relationship_requires_one_top_level_benchmark(tmp_path):
+    subdir = "robotics/benchmarks"
+    directory = tmp_path / "ontology" / subdir
+    directory.mkdir(parents=True)
+    for slug, parents in {
+        "main": [],
+        "other": [],
+        "suite": ["main.md"],
+        "ambiguous": ["main.md", "other.md"],
+        "subsuite": ["suite.md"],
+    }.items():
+        data = {
+            "type": "Term", "iri": f"https://example.org/{slug}",
+            "pref_label": slug, "broader": parents,
+        }
+        (directory / f"{slug}.md").write_text(f"---\n{yaml.safe_dump(data)}---\n")
+    assert ingest.suite_benchmarks(tmp_path, (subdir,)) == {
+        "https://example.org/suite": ("https://example.org/main", "main"),
+    }
 
 
 def test_write_rows_structured_dataset(ctx, paper):

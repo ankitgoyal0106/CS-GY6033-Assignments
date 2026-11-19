@@ -24,12 +24,12 @@ from kdb_tools import guard
 from kdb_tools.actions import Context
 from kdb_tools.actions.objects import RegisterMedia
 from kdb_tools.agent import Chunk, Quote, extraction_agent, toolset
-from kdb_tools.bundle import read_page
+from kdb_tools.bundle import load as load_bundle, read_page, resolve
 from kdb_tools.locate import find_quote as find_pdf_boxes
 from kdb_tools.locate import inside
 from kdb_tools.media import sha256_of
 from kdb_tools.tools import Checked, KdbTools, Match
-from kdb_tools.validate import normalize_name
+from kdb_tools.validate import ancestors, normalize_name
 from physical_ai_kdb.rules import missing_conditions, vla
 from pydantic import BaseModel, Field, ValidationError
 from pydantic_ai import Agent, RunContext
@@ -45,11 +45,20 @@ from pydantic_ai.usage import UsageLimits
 
 from .disputes import Dispute, PriorClaim, find_prior_claims as lookup_prior_claims, write_disputes
 from .request_guard import request_size_guard
+from .result_tables import TABLE_NUMBER, extract_result_tables, render_result_tables
 
 logger = logging.getLogger(__name__)
 LOOKUP_REQUEST_LIMIT = 8
+PRECEDING_PAGE_CHARS = 4000
+RESULT_TERM_KINDS = {
+    "task": "tasks",
+    "benchmark": "benchmarks",
+    "suite": "benchmarks",
+    "embodiment": "embodiments",
+    "perturbation": "perturbations",
+}
 RESULT_TABLE_CAPTION = re.compile(
-    r"\bTable[ \t]+[A-Z]?\d+[ \t]*[:.][ \t]*[^\n]*\b(?:results?|performance|success rates?|accuracy)\b",
+    rf"\bTable[ \t]+{TABLE_NUMBER}[ \t]*[:.][ \t]*[^\n]*\b(?:results?|performance|success rates?|accuracy)\b",
     re.IGNORECASE,
 )
 
@@ -124,7 +133,10 @@ INSTRUCTIONS = """
 You are extracting evidence-grounded information from research papers
 about vision-language-action (VLA) robot models.
 
-Use the provided PDF pages as the source of all new evidence.
+Use the active PDF pages as the source of all new evidence. A preceding page
+excerpt may clarify evaluation conditions for an active-page result when the
+text links both to the same experiment. Only cite active pages. Keep conditions
+for different experiments separate, including simulated and real-robot setups.
 
 Extract information into these categories:
 
@@ -144,6 +156,9 @@ Extract information into these categories:
    Candidates for numerical experimental results, including the model,
    value, metric, exact evidence location, and any reported conditions.
    Look for scores in results tables, including appendix tables, and in prose.
+   When a structured table is supplied, extract each reported per-task score with its
+   model, column header and exact cell box. Treat any explicitly marked aggregate as
+   a separate result with its own conditions.
 
 5. disputes:
    Only when the paper explicitly corrects or challenges an earlier statement, use
@@ -169,7 +184,8 @@ EVIDENCE RULES:
 - Never invent missing information.
 - Leave optional fields empty when unsupported.
 - For a result's task, use the robot activity or skill established by the table caption,
-  evaluation setup, or suite description in the supplied pages.
+  evaluation setup, or suite description in the supplied pages. When a table heading
+  abbreviates a task, use its described activity to select a supported ontology term.
 - Capture the model, metric, score, and its evidence before resolving conditions. Keep that
   result candidate when a task, benchmark, suite, embodiment, or trial count is unresolved.
   Report conditions supported by the text, using a seeded label when it matches and an exact
@@ -208,14 +224,26 @@ class Ingested:
     checked: Checked = field(default_factory=Checked)  # okf-validate and okf-ground on those rows only
 
 
+def result_term_folders(root: Path) -> dict[str, tuple[str, ...]]:
+    extensions = sorted(
+        domain for domain, parents in ancestors(load_bundle(root)).items()
+        if "robotics" in parents
+    )
+    return {
+        field: tuple(f"{domain}/{kind}" for domain in ("robotics", *extensions))
+        for field, kind in RESULT_TERM_KINDS.items()
+    }
+
+
 def extraction_instructions(root: Path | None) -> str:
     instructions = INSTRUCTIONS
     if root is not None:
+        result_folders = result_term_folders(root)
         term_folders = {
-            "result task": ("robotics/tasks",),
-            "result benchmark or suite": ("robotics/benchmarks",),
-            "result embodiment": ("robotics/embodiments",),
-            "result perturbation": ("robotics/perturbations",),
+            "result task": result_folders["task"],
+            "result benchmark or suite": result_folders["benchmark"],
+            "result embodiment": result_folders["embodiment"],
+            "result perturbation": result_folders["perturbation"],
             "dataset collection": ("vla-datasets/collection",),
             "training role": ("datasets/roles", "vla-datasets/roles"),
         }
@@ -374,13 +402,40 @@ def extract_checkpointed(
     return facts
 
 
-def pdf_chunks(pdf: Path, pages_per_chunk: int = 3) -> Iterator[tuple[Chunk, str]]:
-    """Keep word spaces in tightly typeset PDFs and retain the source page numbers."""
+def pdf_chunks(
+    pdf: Path, pages_per_chunk: int = 3, *, context: int = 32768,
+) -> Iterator[tuple[Chunk, str]]:
+    """Retain source page numbers and include bounded setup context from the preceding page."""
     with pdfplumber.open(pdf) as document:
         texts = [page.extract_text(x_tolerance=1) or "" for page in document.pages]
+        layouts = [render_result_tables(extract_result_tables(page)) for page in document.pages]
     for start in range(0, len(texts), pages_per_chunk):
         pages = list(range(start + 1, min(start + pages_per_chunk, len(texts)) + 1))
-        prompt = "\n".join(f"=== page {page} ===\n{texts[page - 1]}" for page in pages)
+        sections = [f"=== page {page} ===\n{texts[page - 1]}" for page in pages]
+        prompt = "\n".join(sections)
+        if any(layouts[page - 1] for page in pages):
+            with_layout = "\n".join(
+                f"{section}\n\n{layouts[page - 1]}" if layouts[page - 1] else section
+                for page, section in zip(pages, sections)
+            )
+            try:
+                # Leave additional room for model tool schemas alongside the table cells.
+                guard.check(INSTRUCTIONS + "\n" + with_layout, context - 4096)
+            except guard.PromptTooLong:
+                pass
+            else:
+                prompt = with_layout
+        if start and texts[start - 1].strip():
+            excerpt = texts[start - 1][-PRECEDING_PAGE_CHARS:]
+            with_context = (
+                f"=== Preceding page {start} (context only) ===\n{excerpt}\n\n" + prompt
+            )
+            try:
+                guard.check(INSTRUCTIONS + "\n" + with_context, context - 2048)
+            except guard.PromptTooLong:
+                pass
+            else:
+                prompt = with_context
         yield Chunk(pdf, pages), prompt
 
 
@@ -396,7 +451,7 @@ def collect_chunk_facts(
 
     collected = ChunkFacts()
 
-    for chunk, prompt in pdf_chunks(pdf, pages_per_chunk):
+    for chunk, prompt in pdf_chunks(pdf, pages_per_chunk, context=context):
         try:
             # Reserve space for instructions and the model's response.
             guard.check(INSTRUCTIONS + "\n" + prompt, context - 2048)
@@ -659,51 +714,57 @@ def resolve_ontology_iri(
     ontology_root: Path,
     folder: str,
     name: str,
+    *extension_folders: str,
 ) -> str:
-    """Resolve an ontology term using its title, preferred label, or aliases."""
-
-    directory = ontology_root / folder
-    target = name.strip().casefold()
-
-    for path in directory.glob("*.md"):
-        labels = []
-        iri = None
-        reading_aliases = False
-
-        for line in path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-
-            if stripped == "---":
-                if iri is not None:
-                    break
+    """Resolve a term IRI or an unambiguous title, preferred label, or alias."""
+    name = name.strip()
+    target = normalize_name(name)
+    matches = set()
+    for term_folder in (folder, *extension_folders):
+        for path in (ontology_root / term_folder).glob("*.md"):
+            frontmatter = read_page(ontology_root, path).frontmatter or {}
+            iri = frontmatter.get("iri")
+            if frontmatter.get("type") != "Term" or not isinstance(iri, str):
                 continue
+            if iri == name:
+                return iri
+            aliases = frontmatter.get("alt_labels")
+            labels = [frontmatter.get("title"), frontmatter.get("pref_label")]
+            if isinstance(aliases, list):
+                labels.extend(aliases)
+            if target and any(isinstance(label, str) and normalize_name(label) == target for label in labels):
+                matches.add(iri)
 
-            if reading_aliases and stripped.startswith("- "):
-                labels.append(stripped[2:].strip("'\""))
-                continue
-
-            reading_aliases = False
-
-            if ":" not in line or line.startswith(" "):
-                continue
-
-            key, value = line.split(":", 1)
-            key = key.strip()
-            value = value.strip().strip("'\"")
-
-            if key in ("title", "pref_label"):
-                labels.append(value)
-            elif key == "iri":
-                iri = value
-            elif key == "alt_labels":
-                reading_aliases = True
-
-        if iri and (iri == name.strip() or any(label.casefold() == target for label in labels)):
-            return iri
-
+    if len(matches) == 1:
+        return matches.pop()
+    if matches:
+        raise ValueError(f"Ambiguous ontology term '{name}' in {folder}")
     raise ValueError(f"Unknown ontology term '{name}' in {folder}")
 
 
+def suite_benchmarks(root: Path, folders: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+    """Map a suite to its declared benchmark when it has one direct, top-level parent."""
+    terms = {}
+    for folder in folders:
+        for path in (root / "ontology" / folder).glob("*.md"):
+            page = read_page(root, path)
+            fm = page.frontmatter or {}
+            if fm.get("type") == "Term" and isinstance(fm.get("iri"), str):
+                terms[path.resolve()] = page
+
+    benchmarks = {}
+    for page in terms.values():
+        parents = page.frontmatter.get("broader")
+        if not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], str):
+            continue
+        parent = terms.get(resolve(root, page.rel, parents[0]))
+        if parent is None or parent.frontmatter.get("broader"):
+            continue
+        label = parent.frontmatter.get("pref_label")
+        if isinstance(label, str) and label.strip():
+            benchmarks[page.frontmatter["iri"]] = (parent.frontmatter["iri"], label)
+
+    return benchmarks
 
 
 def save_rows(
@@ -1108,26 +1169,27 @@ def build_result_rows(
     model_iris = {iri for matches in labels.values() for iri in matches}
     rows = {}
 
-    folders = {
-        "task": "robotics/tasks",
-        "benchmark": "robotics/benchmarks",
-        "suite": "robotics/benchmarks",
-        "embodiment": "robotics/embodiments",
-        "perturbation": "robotics/perturbations",
-    }
+    folders = result_term_folders(ctx.root)
+    benchmarks = suite_benchmarks(ctx.root, folders["benchmark"])
 
     for fact, evidence in facts:
-        fields = {vla(key): value for key, value in fact.model_dump().items()}
-        issues = [f"missing {key}" for key in missing_conditions(fields)]
+        issues = []
         conditions = {}
-        for field, folder in folders.items():
+        for field, (folder, *extensions) in folders.items():
             label = getattr(fact, field)
             if label:
                 try:
-                    conditions[field] = resolve_ontology_iri(ctx.root / "ontology", folder, label)
+                    conditions[field] = resolve_ontology_iri(ctx.root / "ontology", folder, label, *extensions)
                 except ValueError:
                     issues.append(f"unmapped {field} {label!r}")
 
+        parent = benchmarks.get(conditions.get("suite"))
+        if not fact.benchmark and parent is not None:
+            conditions["benchmark"], label = parent
+            fact = fact.model_copy(update={"benchmark": label})
+
+        fields = {vla(key): value for key, value in fact.model_dump().items()}
+        issues[:0] = [f"missing {key}" for key in missing_conditions(fields)]
         if issues:
             logger.warning(
                 "Skipped result on page %s (%s, %s): %s",
