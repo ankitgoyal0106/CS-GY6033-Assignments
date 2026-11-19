@@ -1,0 +1,155 @@
+"""Condition metadata and bounded PDF context for parsed evaluation tables."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+
+from pdfplumber.page import Page
+from pdfplumber.utils import cluster_objects
+from kdb_tools.agent import Chunk, Quote, problems_with
+from pydantic import BaseModel, Field, TypeAdapter
+
+from .result_tables import ResultTable
+
+
+class EvaluationConditions(BaseModel):
+    task: str | None = None
+    benchmark: str | None = None
+    suite: str | None = None
+    embodiment: str | None = None
+    perturbation: str | None = None
+    trials: int | None = Field(default=None, ge=1)
+    trials_reported: bool | None = None
+
+
+class ColumnConditions(EvaluationConditions):
+    column: str = Field(description="Exact column header from the structured table")
+
+
+class SetupQuote(BaseModel):
+    page: int = Field(ge=1)
+    quote: str = Field(min_length=1, description="Short verbatim PDF quote supporting the evaluation conditions")
+
+
+class TableSetup(EvaluationConditions):
+    table: str = Field(description="Exact table label, such as Table 2")
+    page: int = Field(ge=1)
+    metric: str | None = None
+    columns: list[ColumnConditions] = Field(default_factory=list)
+    evidence: list[SetupQuote] = Field(min_length=1, max_length=4)
+
+
+def caption_metric(caption: str) -> str | None:
+    """Use a named metric when the caption explicitly identifies only one."""
+    names = {
+        name.removesuffix("s") for name in
+        re.findall(r"\b(?:success rates?|accuracy|win rates?)\b", caption.casefold())
+    }
+    return names.pop() if len(names) == 1 else None
+
+
+_ROBOT = re.compile(r"\b(?:robot(?:ic)?s?|arms?|manipulators?|hardware|platform|embodiment)\b", re.I)
+_SETUP = re.compile(
+    r"\b(?:we (?:use|used|deploy|deployed|evaluate|evaluated)|the (?:target|real) robot|"
+    r"evaluation setup|experimental setup|robot platform|hardware setup)\b", re.I,
+)
+_TABLE_REFERENCE = re.compile(r"\b(?:reported|shown|summarized|summarised|presented)\s+in\s+table\b", re.I)
+
+
+def setup_prose(page: Page, text: str) -> str:
+    """Keep two-column prose in reading order when a central gutter is visible."""
+    middle = page.width / 2
+    lines = cluster_objects(page.extract_words(x_tolerance=1), "top", 2)
+    across = [
+        words for words in lines
+        if words[0]["x0"] < middle - 25 and words[-1]["x1"] > middle + 25
+    ]
+    gutters = sum(
+        not any(word["x0"] < middle + 3 and word["x1"] > middle - 3 for word in words)
+        for words in across
+    )
+    if gutters < 4 or gutters < 0.35 * len(across):
+        return text
+    return "\n\n".join(
+        page.crop(box).extract_text(x_tolerance=1) or ""
+        for box in ((0, 0, middle, page.height), (middle, 0, page.width, page.height))
+    )
+
+
+def setup_excerpts(texts: list[str], active: list[int], tables: list[ResultTable]) -> list[tuple[int, str]]:
+    """Find a few earlier-prose references and hardware descriptions for the active tables."""
+    names = {table.label for table in tables}
+    matchers = [re.compile(rf"\b{re.escape(name)}\b(?!\.\d)", re.I) for name in sorted(names)]
+    references, hardware = [], {}
+    seen = set()
+    for page, text in enumerate(texts[:active[-1]], 1):
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if not (_SETUP.search(line) or any(pattern.search(line) for pattern in matchers)):
+                continue
+            snippet = "\n".join(lines[max(0, i - 1):i + 3]).strip()
+            key = " ".join(snippet.split())
+            if key in seen:
+                continue
+            seen.add(key)
+            if _TABLE_REFERENCE.search(snippet) and any(pattern.search(snippet) for pattern in matchers):
+                references.append((page, snippet[:650]))
+            elif _SETUP.search(line) and _ROBOT.search(line + " " + " ".join(lines[i+1:i+3])):
+                hardware.setdefault(page, snippet[:650])
+
+    # Prefer specific references near the evaluation, then bounded hardware evidence.
+    references.sort(key=lambda item: abs(active[0] - item[0]))
+    return [*references[:2], *list(hardware.items())[:3]]
+
+
+class BenchmarkCondition(SetupQuote):
+    paper: str
+    value: str
+
+
+class BenchmarkProfile(BaseModel):
+    benchmark: str
+    suites: list[str]
+    conditions: dict[str, BenchmarkCondition]
+
+
+def grounded_benchmark_conditions(root: Path) -> dict[tuple[str, str], dict[str, str]]:
+    """Verify configured defaults against local source PDFs before using them."""
+    data = Path(__file__).with_name("benchmark_profiles.json").read_bytes()
+    profiles = TypeAdapter(list[BenchmarkProfile]).validate_json(data)
+    defaults = {}
+    for profile in profiles:
+        verified = {}
+        for field, source in profile.conditions.items():
+            if field not in {"task", "embodiment"}:
+                continue
+            pdf = root / "papers" / f"{source.paper}.pdf"
+            if pdf.is_file() and not problems_with(
+                Chunk(pdf, [source.page]), [Quote(page=source.page, quote=source.quote)],
+            ):
+                verified[field] = source.value
+        for suite in profile.suites:
+            defaults[profile.benchmark, suite] = verified
+    return defaults
+
+
+_TOTAL_TRIALS = re.compile(
+    r"\b(?:on|across)\s+(?:\d+|[a-z]+)\s+(?:\w+\s+){0,3}(?:suites|tasks|conditions)\s+"
+    r"(?:over|across|in|for|with)\s+([\d,]+)\s+trials?\b",
+    re.IGNORECASE,
+)
+_PER_RESULT_TRIALS = re.compile(
+    r"\b([\d,]+)\s+trials?\s+(?:per|for each)\s+(?:task|suite|column|condition|result)\b",
+    re.IGNORECASE,
+)
+
+
+def is_collective_trial_count(setup: TableSetup) -> bool:
+    """Recognize a total across several columns without a stated per-result count."""
+    if setup.trials is None:
+        return False
+    quotes = " ".join(" ".join(ref.quote.split()) for ref in setup.evidence)
+    totals = {int(n.replace(",", "")) for n in _TOTAL_TRIALS.findall(quotes)}
+    per_result = {int(n.replace(",", "")) for n in _PER_RESULT_TRIALS.findall(quotes)}
+    return setup.trials in totals and setup.trials not in per_result

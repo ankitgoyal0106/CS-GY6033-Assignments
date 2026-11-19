@@ -1177,6 +1177,64 @@ def test_tinyvla_table_rows_use_preceding_setup_and_extended_terms(ctx):
     assert ctx.lake.con.execute("SELECT count(*) FROM results").fetchone() == (5,)
 
 
+def test_normal_ingest_materializes_a_table_from_shared_conditions(ctx, tmp_path):
+    source = STARTER / "kdb" / "papers" / "2409.12514.pdf"
+    if not source.is_file():
+        pytest.skip("requires the course-pinned TinyVLA PDF")
+    pdf = ctx.root / "papers" / source.name
+    shutil.copyfile(source, pdf)
+    shutil.copytree(
+        STARTER / "kdb" / "ontology" / "robotics",
+        ctx.root / "ontology" / "robotics",
+        dirs_exist_ok=True,
+    )
+    spec_path = STARTER / "ontology_specs" / "tinyvla.yaml"
+    report = Report("seed")
+    report.extra.update(written=[], terms=0, types=0)
+    seed_action(ctx, str(spec_path), yaml.safe_load(spec_path.read_text()), report)
+    assert not report.errors
+
+    models = ["Diffusion Policy", "Multimodal Diffusion", "OpenVLA", "TinyVLA-S", "TinyVLA-B", "TinyVLA-H"]
+    columns = {
+        "PlaceTennis": "Pick and place", "FlipMug": "Mug uprighting", "StackCubes": "Stacking",
+        "CloseDrawer": "Articulated object manipulation", "OpenBox": "Box lid opening",
+    }
+
+    def respond(messages, info):
+        prompt = next(part.content for part in messages[-1].parts if isinstance(part, UserPromptPart))
+        payload = {}
+        if "=== page 4 ===" in prompt:
+            assert "Structured TABLE II:" in prompt
+            assert "shown in Table II. We evaluate each model 20 trials per" in prompt
+            payload = {
+                "models": [{"name": name, "quote": name, "page": 4} for name in models],
+                "table_setups": [{
+                    "table": "Table II", "page": 4, "suite": "TinyVLA single-arm tasks",
+                    "embodiment": "Franka Panda", "trials": 20, "trials_reported": True,
+                    "columns": [{"column": column, "task": task} for column, task in columns.items()],
+                    "evidence": [
+                        {"page": 3, "quote": "a Franka Panda 7Dof robot arms"},
+                        {"page": 4, "quote": "We evaluate each model 20 trials per task in single arm setting."},
+                    ],
+                }],
+            }
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, payload)])
+
+    agent = ingest.make_agent(FunctionModel(respond), root=ctx.root)
+    first = ingest.ingest(ctx, pdf, agent, 32768, checkpoint_dir=tmp_path / "checkpoints")
+    assert len([row for row in first.rows if row.startswith("results/")]) == 30
+    assert not first.checked.errors and not first.checked.warnings
+    bot, benchmark, count = ctx.lake.con.execute(
+        "SELECT DISTINCT embodiment, benchmark, count(*) FROM results GROUP BY ALL"
+    ).fetchone()
+    assert bot == ROBOTICS + "embodiments/franka-panda"
+    assert benchmark.endswith("/tinyvla-real-robot-evaluation") and count == 30
+
+    replay = ingest.ingest(ctx, pdf, agent, 32768)
+    assert not any(row.startswith("results/") for row in replay.rows)
+    assert ctx.lake.con.execute("SELECT count(*) FROM results").fetchone() == (30,)
+
+
 def test_collect_chunk_facts(paper):
     response = {
         "models": [

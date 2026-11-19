@@ -1,0 +1,25 @@
+[
+  {
+    "benchmark": "https://kdb.aegean.ai/robotics/benchmarks/libero",
+    "suites": [
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-spatial",
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-object",
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-goal",
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-long"
+    ],
+    "conditions": {
+      "task": {
+        "value": "https://kdb.aegean.ai/robotics/tasks/manipulation",
+        "paper": "2306.03310",
+        "page": 2,
+        "quote": "LIBERO generates 130 language-conditioned robot manipulation tasks"
+      },
+      "embodiment": {
+        "value": "https://kdb.aegean.ai/robotics/embodiments/franka-panda",
+        "paper": "2502.19645",
+        "page": 5,
+        "quote": "which features a Franka Emika Panda arm in simulation"
+      }
+    }
+  }
+]

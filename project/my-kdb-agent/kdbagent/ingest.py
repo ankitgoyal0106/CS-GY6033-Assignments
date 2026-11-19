@@ -23,7 +23,7 @@ import pdfplumber
 from kdb_tools import guard
 from kdb_tools.actions import Context
 from kdb_tools.actions.objects import RegisterMedia
-from kdb_tools.agent import Chunk, Quote, extraction_agent, toolset
+from kdb_tools.agent import Chunk, Quote, extraction_agent, problems_with, toolset
 from kdb_tools.bundle import load as load_bundle, read_page, resolve
 from kdb_tools.locate import find_quote as find_pdf_boxes
 from kdb_tools.locate import inside
@@ -45,7 +45,11 @@ from pydantic_ai.usage import UsageLimits
 
 from .disputes import Dispute, PriorClaim, find_prior_claims as lookup_prior_claims, write_disputes
 from .request_guard import request_size_guard
-from .result_tables import TABLE_NUMBER, extract_result_tables, render_result_tables
+from .result_conditions import (
+    EvaluationConditions, TableSetup, caption_metric, grounded_benchmark_conditions,
+    is_collective_trial_count, setup_excerpts, setup_prose,
+)
+from .result_tables import TABLE_NUMBER, ResultTable, extract_result_tables, render_result_tables
 
 logger = logging.getLogger(__name__)
 LOOKUP_REQUEST_LIMIT = 8
@@ -94,7 +98,7 @@ class TrainingFact(Quote):
     role: str | None = None
 
 
-class ResultFact(Quote):
+class ResultFact(Quote, EvaluationConditions):
     model: str
     value: float
     metric: str
@@ -104,13 +108,6 @@ class ResultFact(Quote):
         max_length=4,
         description="For a PDF table result, the value's [x0, y0, x1, y1] box from find_value",
     )
-    task: str | None = None
-    benchmark: str | None = None
-    suite: str | None = None
-    embodiment: str | None = None
-    perturbation: str | None = None
-    trials: int | None = Field(default=None, ge=1)
-    trials_reported: bool | None = None
 
 
 class ChunkFacts(BaseModel):
@@ -122,6 +119,7 @@ class ChunkFacts(BaseModel):
     datasets: list[DatasetFact] = Field(default_factory=list)
     training: list[TrainingFact] = Field(default_factory=list)
     results: list[ResultFact] = Field(default_factory=list)
+    table_setups: list[TableSetup] = Field(default_factory=list)
     disputes: list[Dispute] = Field(default_factory=list)
     paper_title: str | None = Field(
         default=None,
@@ -156,9 +154,15 @@ Extract information into these categories:
    Candidates for numerical experimental results, including the model,
    value, metric, exact evidence location, and any reported conditions.
    Look for scores in results tables, including appendix tables, and in prose.
-   When a structured table is supplied, extract each reported per-task score with its
-   model, column header and exact cell box. Treat any explicitly marked aggregate as
-   a separate result with its own conditions.
+   For a structured table with one evaluation protocol across its model rows, return one
+   table_setups record. Use its printed table label, page, shared conditions and one
+   columns entry per task column. A column can override a shared condition. Copy verbatim
+   setup evidence from the active pages or the evaluation excerpts. Use trial counts only
+   at the scope reported for each score. A total across several columns is not a per-score
+   count. Python supplies the
+   exact model names, values and cell boxes. Use results for prose, unsupported table
+   layouts, aggregates, or tables whose setup differs by model row. Avoid repeating a
+   structured cell in results when its setup already covers it.
 
 5. disputes:
    Only when the paper explicitly corrects or challenges an earlier statement, use
@@ -214,6 +218,12 @@ class Paper:
     @property
     def arxiv_id(self) -> str:
         return self.pdf.stem  # the library keeps each paper as papers/<arxiv-id>.pdf
+
+
+@dataclass
+class PdfChunk(Chunk):
+    tables: list[ResultTable] = field(default_factory=list)
+    setup_pages: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -404,15 +414,21 @@ def extract_checkpointed(
 
 def pdf_chunks(
     pdf: Path, pages_per_chunk: int = 3, *, context: int = 32768,
-) -> Iterator[tuple[Chunk, str]]:
+) -> Iterator[tuple[PdfChunk, str]]:
     """Retain source page numbers and include bounded setup context from the preceding page."""
     with pdfplumber.open(pdf) as document:
         texts = [page.extract_text(x_tolerance=1) or "" for page in document.pages]
-        layouts = [render_result_tables(extract_result_tables(page)) for page in document.pages]
+        tables_by_page = [extract_result_tables(page) for page in document.pages]
+        layouts = [render_result_tables(tables) for tables in tables_by_page]
+        prose = texts
+        if any(layouts):
+            prose = [setup_prose(page, text) for page, text in zip(document.pages, texts)]
     for start in range(0, len(texts), pages_per_chunk):
         pages = list(range(start + 1, min(start + pages_per_chunk, len(texts)) + 1))
         sections = [f"=== page {page} ===\n{texts[page - 1]}" for page in pages]
         prompt = "\n".join(sections)
+        tables = []
+        setup_pages = list(pages)
         if any(layouts[page - 1] for page in pages):
             with_layout = "\n".join(
                 f"{section}\n\n{layouts[page - 1]}" if layouts[page - 1] else section
@@ -425,6 +441,7 @@ def pdf_chunks(
                 pass
             else:
                 prompt = with_layout
+                tables = [table for page in pages for table in tables_by_page[page - 1]]
         if start and texts[start - 1].strip():
             excerpt = texts[start - 1][-PRECEDING_PAGE_CHARS:]
             with_context = (
@@ -436,7 +453,87 @@ def pdf_chunks(
                 pass
             else:
                 prompt = with_context
-        yield Chunk(pdf, pages), prompt
+                setup_pages.append(start)
+        if tables:
+            excerpts = setup_excerpts(prose, pages, tables)
+            if excerpts:
+                setup_text = "\n\n".join(f"PDF page {page}:\n{text}" for page, text in excerpts)
+                with_setup = f"=== Evaluation excerpts (setup evidence only) ===\n{setup_text}\n\n{prompt}"
+                try:
+                    guard.check(INSTRUCTIONS + "\n" + with_setup, context - 4096)
+                except guard.PromptTooLong:
+                    pass
+                else:
+                    prompt = with_setup
+                    setup_pages.extend(page for page, _ in excerpts)
+        yield PdfChunk(pdf, pages, tables=tables, setup_pages=setup_pages), prompt
+
+
+def table_results(
+    chunk: PdfChunk, extracted: ChunkFacts, occupied: set[tuple[int, tuple[float, ...]]],
+) -> list[ResultFact]:
+    """Build score facts from parsed cells and source-verified table metadata."""
+    facts = []
+    fields = set(EvaluationConditions.model_fields)
+    for table in chunk.tables:
+        remaining = [
+            cell for cell in table.cells
+            if not cell.aggregate and (cell.page, cell.bbox) not in occupied
+            and not any(
+                fact.page == cell.page and fact.cell_bbox and
+                all(abs(a - b) <= 1 for a, b in zip(fact.cell_bbox, cell.bbox))
+                for fact in extracted.results
+            )
+        ]
+        if not remaining:
+            continue
+        candidates = [
+            setup for setup in extracted.table_setups
+            if setup.page == table.page and setup.table.strip().casefold() == table.label.casefold()
+        ]
+        if not candidates:
+            logger.warning(
+                "PDF page %s, %s: no shared setup for %s parsed score cells",
+                table.page, table.label, len(remaining),
+            )
+            continue
+        if len(candidates) != 1:
+            logger.warning("PDF page %s, %s: ambiguous setup response", table.page, table.label)
+            continue
+
+        setup = candidates[0]
+        problem = problems_with(
+            Chunk(chunk.document, sorted(set(chunk.setup_pages))),
+            [Quote(page=quote.page, quote=quote.quote) for quote in setup.evidence],
+        )
+        if problem:
+            logger.warning("PDF page %s, %s: invalid setup evidence: %s", table.page, table.label, problem[0])
+            continue
+        metric = setup.metric or caption_metric(table.caption)
+        if not metric:
+            logger.warning("PDF page %s, %s: missing result metric", table.page, table.label)
+            continue
+
+        shared = setup.model_dump(include=fields, exclude_none=True)
+        if is_collective_trial_count(setup):
+            shared.pop("trials", None)
+            shared["trials_reported"] = False
+        columns = {
+            column.column: column.model_dump(include=fields, exclude_none=True) for column in setup.columns
+        }
+        if len(columns) != len(setup.columns) or columns.keys() - {cell.column for cell in table.cells}:
+            logger.warning("PDF page %s, %s: invalid column mapping", table.page, table.label)
+            continue
+        for cell in remaining:
+            conditions = {**shared, **columns.get(cell.column, {})}
+            if conditions.get("trials_reported") is False:
+                conditions.pop("trials", None)
+            facts.append(ResultFact(
+                model=cell.model, value=cell.value, quote=cell.quote, page=cell.page,
+                cell_bbox=list(cell.bbox), metric=metric, **conditions,
+            ))
+            occupied.add((cell.page, cell.bbox))
+    return facts
 
 
 def collect_chunk_facts(
@@ -446,10 +543,12 @@ def collect_chunk_facts(
     pages_per_chunk: int = 3,
     *,
     checkpoint_dir: Path | None = None,
+    existing_cells: set[tuple[int, tuple[float, ...]]] | None = None,
 ) -> ChunkFacts:
     """Collect all structured facts from every PDF chunk."""
 
     collected = ChunkFacts()
+    occupied = set(existing_cells or ())
 
     for chunk, prompt in pdf_chunks(pdf, pages_per_chunk, context=context):
         try:
@@ -463,8 +562,10 @@ def collect_chunk_facts(
             logger.warning("Extraction failed for %s on PDF pages %s", pdf.name, chunk.pages)
             raise
 
+        result.results.extend(table_results(chunk, result, occupied))
+
         # Flag likely tables whose scores never reached the writer.
-        result_pages = {fact.page for fact in result.results}
+        result_pages = {fact.page for fact in result.results} | {table.page for table in chunk.tables}
         page_texts = re.split(r"(?m)^=== page \d+ ===\n", prompt)[1:]
         for page, text in zip(chunk.pages, page_texts):
             if page not in result_pages and RESULT_TABLE_CAPTION.search(text):
@@ -485,6 +586,20 @@ def collect_chunk_facts(
             collected.paper_title = result.paper_title.strip()
 
     return collected
+
+
+def written_result_cells(ctx: Context, paper: Paper) -> set[tuple[int, tuple[float, ...]]]:
+    """Find already-written score cells from the same source PDF."""
+    existing_cells = set()
+    for (raw_evidence,) in ctx.lake.con.execute(
+        "SELECT evidence FROM results WHERE contains(CAST(evidence AS VARCHAR), ?)", [paper.sha256],
+    ).fetchall():
+        refs = json.loads(raw_evidence) if isinstance(raw_evidence, str) else raw_evidence
+        existing_cells.update(
+            (ref["page"], tuple(ref["bbox"]))
+            for ref in refs or [] if ref.get("sha256") == paper.sha256 and "value" in ref and "bbox" in ref
+        )
+    return existing_cells
 
 
 def ingest(
@@ -512,13 +627,13 @@ def ingest(
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         checkpoint_dir = checkpoint_dir / key
 
-    # Extract facts from every PDF chunk.
     extracted = collect_chunk_facts(
         agent,
         paper.pdf,
         context,
         pages_per_chunk,
         checkpoint_dir=checkpoint_dir,
+        existing_cells=written_result_cells(ctx, paper),
     )
 
     # Combine supported fact types.
@@ -1126,7 +1241,7 @@ def locate_result_model(paper: Paper, name: str, result_evidence: dict) -> dict 
                     continue
                 if left - box[2] > 0.2:
                     between = page.crop((box[2] + 0.1, page.height - top, left - 0.1, page.height - bottom))
-                    text = re.sub(r"\[[\d,\s–-]+\]", "", between.extract_text() or "")
+                    text = re.sub(r"\[[\d,\s–-]+\]|\(ours\)", "", between.extract_text() or "", flags=re.I)
                     # Reject a partial name if more text appears before the numeric columns.
                     if not re.fullmatch(r"[\d\s.,%±+–—−*†‡()/-]*", text):
                         continue
@@ -1171,6 +1286,7 @@ def build_result_rows(
 
     folders = result_term_folders(ctx.root)
     benchmarks = suite_benchmarks(ctx.root, folders["benchmark"])
+    defaults = grounded_benchmark_conditions(ctx.root)
 
     for fact, evidence in facts:
         issues = []
@@ -1187,6 +1303,23 @@ def build_result_rows(
         if not fact.benchmark and parent is not None:
             conditions["benchmark"], label = parent
             fact = fact.model_copy(update={"benchmark": label})
+
+        # A marked comparison may use another source's protocol. Require explicit
+        # conditions for those rows before applying any benchmark defaults.
+        if not re.search(r"[∗*†‡]\s*$", fact.model):
+            profile = defaults.get((conditions.get("benchmark"), conditions.get("suite")), {})
+            updates = {}
+            for field, value in profile.items():
+                if getattr(fact, field):
+                    continue
+                folder, *extensions = folders[field]
+                try:
+                    conditions[field] = resolve_ontology_iri(ctx.root / "ontology", folder, value, *extensions)
+                except ValueError:
+                    continue
+                updates[field] = value
+            if updates:
+                fact = fact.model_copy(update=updates)
 
         fields = {vla(key): value for key, value in fact.model_dump().items()}
         issues[:0] = [f"missing {key}" for key in missing_conditions(fields)]

@@ -102,3 +102,64 @@ def test_ingest_chunk_includes_table_layout_when_it_fits():
     fallback = page_four_prompt(limit)
     assert "=== page 4 ===" in fallback
     assert "Structured TABLE II:" not in fallback
+
+
+def test_rt1_prompt_pulls_cited_hardware_context_from_earlier_pages():
+    path = PAPERS / "2212.06817.pdf"
+    if not path.exists():
+        pytest.skip("requires the course-pinned PDF")
+    chunk, prompt = next((chunk, text) for chunk, text in ingest.pdf_chunks(path) if 10 in chunk.pages)
+    assert 4 in chunk.setup_pages
+    assert 4 not in chunk.pages
+    setup = prompt.split("=== Preceding page", 1)[0]
+    assert "PDF page 4:" in setup
+    assert "We use mobile manipulators from Everyday" in setup
+
+    output = ingest.ChunkFacts.model_validate({"table_setups": [{
+        "table": "Table 2", "page": 10, "embodiment": "Google Robot",
+        "evidence": [{"page": 4, "quote": "We use mobile manipulators from Everyday Robots"}],
+        "metric": "success rate",
+        "columns": [{"column": "Distractors", "perturbation": "Object distractor"}],
+    }]})
+    facts = ingest.table_results(chunk, output, set())
+    assert len(facts) == 16
+    assert all(fact.embodiment == "Google Robot" for fact in facts)
+    assert sum(fact.perturbation == "Object distractor" for fact in facts) == 4
+
+    output.table_setups[0].evidence[0].quote = "All experiments used a different robot."
+    assert ingest.table_results(chunk, output, set()) == []
+
+
+def test_libero_profile_only_uses_conditions_with_verified_sources(tmp_path):
+    from shutil import copyfile
+
+    from kdbagent.result_conditions import grounded_benchmark_conditions
+
+    sources = ("2306.03310", "2502.19645")
+    if any(not (PAPERS / f"{paper}.pdf").is_file() for paper in sources):
+        pytest.skip("requires the course-pinned source PDFs")
+    folder = tmp_path / "papers"
+    folder.mkdir()
+    base = "https://kdb.aegean.ai/robotics/"
+    key = (base + "benchmarks/libero", base + "benchmarks/libero-long")
+    assert grounded_benchmark_conditions(tmp_path)[key] == {}
+    copyfile(PAPERS / "2306.03310.pdf", folder / "2306.03310.pdf")
+    assert grounded_benchmark_conditions(tmp_path)[key] == {"task": base + "tasks/manipulation"}
+    copyfile(PAPERS / "2502.19645.pdf", folder / "2502.19645.pdf")
+    assert grounded_benchmark_conditions(tmp_path)[key] == {
+        "task": base + "tasks/manipulation", "embodiment": base + "embodiments/franka-panda",
+    }
+
+
+def test_trial_scope_distinguishes_collective_total_from_per_result_count():
+    from kdbagent.result_conditions import TableSetup, is_collective_trial_count
+
+    setup = TableSetup.model_validate({
+        "table": "Table 2", "page": 9, "trials": 500,
+        "evidence": [{"page": 9, "quote": "Each method is evaluated on four task suites over 500 trials."}],
+    })
+    assert is_collective_trial_count(setup)
+    setup.evidence[0].quote += " This is 500 trials per method."
+    assert is_collective_trial_count(setup)
+    setup.evidence[0].quote = "We evaluate each model for 500 trials per task suite."
+    assert not is_collective_trial_count(setup)
