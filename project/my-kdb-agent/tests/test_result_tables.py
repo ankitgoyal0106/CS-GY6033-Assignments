@@ -37,6 +37,17 @@ PAPERS = Path(__file__).resolve().parents[1] / "kdb" / "papers"
                 "RT-1": (97, 76, 83, 59),
             },
         ),
+        (
+            "2501.15830", 8, "Table III",
+            ("LIBERO-Spatial", "LIBERO-Object", "LIBERO-Goal", "LIBERO-Long", "Average"),
+            {
+                "Diffusion Policy from scratch": (78.3, 92.5, 68.3, 50.5, 72.4),
+                "Octo fine-tuned": (78.9, 85.7, 84.6, 51.1, 75.1),
+                "OpenVLA fine-tuned": (84.7, 88.4, 79.2, 53.7, 76.5),
+                "TraceVLA fine-tuned": (84.6, 85.2, 75.1, 54.1, 74.8),
+                "SpatialVLA fine-tuned": (88.2, 89.9, 78.6, 55.5, 78.1),
+            },
+        ),
     ],
 )
 def test_ruled_table_preserves_every_model_column_and_score(paper, page_number, label, columns, matrix):
@@ -55,7 +66,7 @@ def test_ruled_table_preserves_every_model_column_and_score(paper, page_number, 
         for cell in table.cells:
             assert cell.page == page_number
             assert list(cell.bbox) in find_quote(page, cell.quote)
-            assert cell.aggregate == (cell.column == "Avg.")
+            assert cell.aggregate == (cell.column in {"Avg.", "Average"})
 
 
 def test_tables_side_by_side_keep_their_own_cells(tmp_path):
@@ -102,6 +113,31 @@ def test_ingest_chunk_includes_table_layout_when_it_fits():
     fallback = page_four_prompt(limit)
     assert "=== page 4 ===" in fallback
     assert "Structured TABLE II:" not in fallback
+
+
+def test_ingest_builds_grouped_scores_from_a_shared_setup():
+    path = PAPERS / "2501.15830.pdf"
+    if not path.exists():
+        pytest.skip("requires the course-pinned PDF")
+
+    chunk, prompt = next((chunk, text) for chunk, text in ingest.pdf_chunks(path) if 8 in chunk.pages)
+    assert "Structured TABLE III:" in prompt
+    output = ingest.ChunkFacts.model_validate({"table_setups": [{
+        "table": "Table III", "page": 8, "benchmark": "LIBERO",
+        "evidence": [{"page": 8, "quote": "LIBERO Simulation Benchmark Results"}],
+        "columns": [
+            {"column": column, "suite": column}
+            for column in ("LIBERO-Spatial", "LIBERO-Object", "LIBERO-Goal", "LIBERO-Long")
+        ],
+    }]})
+    occupied = set()
+    facts = ingest.table_results(chunk, output, occupied)
+    assert len(facts) == 20
+    assert {fact.metric for fact in facts} == {"success rate"}
+    assert {fact.page for fact in facts} == {8}
+    assert all(fact.cell_bbox and fact.suite in {"LIBERO-Spatial", "LIBERO-Object", "LIBERO-Goal", "LIBERO-Long"}
+               for fact in facts)
+    assert ingest.table_results(chunk, output, occupied) == []
 
 
 def test_rt1_prompt_pulls_cited_hardware_context_from_earlier_pages():

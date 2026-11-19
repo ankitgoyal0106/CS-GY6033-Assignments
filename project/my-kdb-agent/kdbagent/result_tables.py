@@ -20,6 +20,8 @@ _SCORE = re.compile(r"(?P<point>[−+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:±\d+(?:\.\d+
 _MODEL_HEADERS = {"model", "models", "method", "methods", "policy", "algorithm"}
 _NON_SCORE_HEADERS = {"param", "params", "parameters", "trials", "episodes", "samples", "rank", "count"}
 _AGGREGATE_HEADERS = {"avg", "average", "overall", "mean"}
+_SCORE_SUBHEADERS = {"sr", "success rate", "accuracy", "score"}
+_DIRECTION = re.compile(r"\(?[↑↓]\)?")
 _CITATION = re.compile(r"\s*(?:\[\d+(?:\s*,\s*\d+)*\]|\([^()]*,\s*\d{4}[a-z]?\)|\(ours\))$", re.I)
 
 Word = dict
@@ -91,11 +93,53 @@ def _model(row: list[Word], first_score: Word) -> str:
     return _CITATION.sub("", _text(words)).strip()
 
 
+def _numbers(row: list[Word]) -> list[tuple[Word, re.Match[str]]]:
+    return [
+        (word, match)
+        for index, word in enumerate(row)
+        if (index == 0 or row[index - 1]["text"] != "±")
+        and (match := _SCORE.fullmatch(word["text"]))
+    ]
+
+
+def _column_labels(header: list[Word], centers: list[float], left: float) -> list[str]:
+    headings = [[] for _ in centers]
+    for word in header:
+        x = _center(word)
+        if x >= left:
+            column = min(range(len(centers)), key=lambda i: abs(x - centers[i]))
+            headings[column].append(word)
+    return [_text(words) for words in headings]
+
+
+def _grouped_labels(headers: list[list[Word]], centers: list[float], left: float) -> list[str]:
+    """Use the parent heading for each score in repeated score/rank pairs."""
+    if len(headers) < 2 or len(centers) < 4 or len(centers) % 2:
+        return []
+    subheaders = _column_labels(headers[-1], centers, left)
+    roles = [_DIRECTION.sub("", label).strip().casefold().rstrip(".") for label in subheaders]
+    groups = list(zip(centers[::2], centers[1::2]))
+    score_slots = []
+    for index in range(0, len(roles), 2):
+        pair = roles[index:index + 2]
+        scores = [slot for slot, role in enumerate(pair, index) if role in _SCORE_SUBHEADERS]
+        if "rank" not in pair or len(scores) != 1:
+            return []
+        score_slots.append(scores[0])
+
+    parents = _column_labels(headers[-2], [(a + b) / 2 for a, b in groups], left)
+    if any(not label for label in parents) or len(set(parents)) != len(parents):
+        return []
+    labels = ["rank"] * len(centers)
+    for slot, parent in zip(score_slots, parents):
+        labels[slot] = parent
+    return labels
+
+
 def _read_cells(
-    page: Page, header: list[Word], rows: list[list[Word]],
+    page: Page, headers: list[list[Word]], header: list[Word] | None, rows: list[list[Word]],
 ) -> tuple[ResultCell, ...]:
-    numeric = [[(word, _SCORE.fullmatch(word["text"])) for word in row] for row in rows]
-    numeric = [[(word, match) for word, match in row if match] for row in numeric]
+    numeric = [_numbers(row) for row in rows]
     if not numeric or len(numeric[0]) < 2:
         return ()
     centers = [_center(word) for word, _ in numeric[0]]
@@ -109,15 +153,14 @@ def _read_cells(
     ):
         return ()
 
-    headings = [[] for _ in centers]
-    for word in header:
-        x = _center(word)
-        if x >= centers[0] - (centers[1] - centers[0]) / 2:
-            column = min(range(len(centers)), key=lambda i: abs(x - centers[i]))
-            headings[column].append(word)
-    labels = [_text(words) for words in headings]
-    if any(not label for label in labels) or len(set(labels)) != len(labels):
-        return ()
+    left = centers[0] - (centers[1] - centers[0]) / 2
+    labels = _grouped_labels(headers, centers, left)
+    if not labels:
+        if header is None:
+            return ()
+        labels = _column_labels(header, centers, left)
+        if any(not label for label in labels) or len(set(labels)) != len(labels):
+            return ()
 
     cells = []
     for row, numbers in zip(rows, numeric):
@@ -164,13 +207,12 @@ def extract_result_tables(page: Page) -> list[ResultTable]:
         aligned = _lines([word for word in words if left - 1 <= word["x0"] and word["x1"] <= right + 1])
         for i in range(len(rules) - 2):
             top, separator = rules[i:i + 2]
+            headers = [line for line in aligned if top < line[0]["top"] < separator]
             header = next(
-                (line for line in reversed(aligned)
-                 if top < line[0]["top"] < separator
-                 and line[0]["text"].casefold() in _MODEL_HEADERS),
+                (line for line in reversed(headers) if line[0]["text"].casefold() in _MODEL_HEADERS),
                 None,
             )
-            if header is None:
+            if header is None and len(headers) < 2:
                 continue
 
             rows = []
@@ -180,7 +222,7 @@ def extract_result_tables(page: Page) -> list[ResultTable]:
                 band = [line for line in aligned if bottom < line[0]["top"] < rule]
                 if not band:
                     break
-                candidate = _read_cells(page, header, rows + band)
+                candidate = _read_cells(page, headers, header, rows + band)
                 if not candidate:
                     break
                 rows.extend(band)
