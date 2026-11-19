@@ -14,3 +14,6 @@
 * **SeedOntology** (ankitgoyal): seeded the datasets ontology, 8 pages written
 * **SeedOntology** (ankitgoyal): seeded the robotics ontology, 31 pages written
 * **SeedOntology** (ankitgoyal): seeded the vla-datasets ontology, 8 pages written
+
+## 2026-11-19
+* **SeedOntology** (ankitgoyal): seeded the ankitgoyal-robotics ontology, 5 pages written
