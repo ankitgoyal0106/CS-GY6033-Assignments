@@ -63,9 +63,10 @@ def _caption(
 ) -> tuple[str, str] | None:
     matches = []
     limit = width / 2 if right < width / 2 else width
+    start = max(left - 32, width / 2) if left >= width / 2 else left - 32
     for line in lines:
-        words = [word for word in line if left - 24 <= word["x0"] < limit]
-        if not words or abs(words[0]["x0"] - left) > 24:
+        words = [word for word in line if start <= word["x0"] < limit]
+        if not words or abs(words[0]["x0"] - left) > 32:
             continue
         y = words[0]["top"]
         gap = top - y if y < top else y - bottom
@@ -136,6 +137,45 @@ def _grouped_labels(headers: list[list[Word]], centers: list[float], left: float
     return labels
 
 
+def _wrapped_labels(
+    headers: list[list[Word]], header: list[Word], centers: list[float], left: float,
+) -> list[str]:
+    """Join centered header fragments when each belongs to one numeric column."""
+    if not 2 <= len(headers) <= 3:
+        return []
+    labels = [[] for _ in centers]
+    for line in headers:
+        fragments: list[list[Word]] = []
+        for word in line:
+            if _center(word) < left:
+                continue
+            if not fragments or word["x0"] - fragments[-1][-1]["x1"] > word["bottom"] - word["top"]:
+                fragments.append([])
+            fragments[-1].append(word)
+        seen = set()
+        for fragment in fragments:
+            start, end = fragment[0]["x0"], fragment[-1]["x1"]
+            middle = (start + end) / 2
+            index = min(range(len(centers)), key=lambda i: abs(middle - centers[i]))
+            pitch = min(abs(centers[index] - x) for i, x in enumerate(centers) if i != index)
+            if index in seen or abs(centers[index] - middle) > pitch / 3:
+                return []
+            if any(start <= x <= end for i, x in enumerate(centers) if i != index):
+                return []
+            label = _text(fragment)
+            if line is not header and label.casefold().rstrip(".") in _AGGREGATE_HEADERS:
+                return []
+            labels[index].append((line is header, label))
+            seen.add(index)
+
+    if any(
+        len(parts) != (1 if any(main for main, _ in parts) else len(headers) - 1)
+        for parts in labels
+    ):
+        return []
+    return [" ".join(label for _, label in parts) for parts in labels]
+
+
 def _read_cells(
     page: Page, headers: list[list[Word]], header: list[Word] | None, rows: list[list[Word]],
 ) -> tuple[ResultCell, ...]:
@@ -159,7 +199,9 @@ def _read_cells(
         if header is None:
             return ()
         labels = _column_labels(header, centers, left)
-        if any(not label for label in labels) or len(set(labels)) != len(labels):
+        if len(headers) > 1 and not all(labels):
+            labels = _wrapped_labels(headers, header, centers, left)
+        if not labels or any(not label for label in labels) or len(set(labels)) != len(labels):
             return ()
 
     cells = []
@@ -209,17 +251,37 @@ def extract_result_tables(page: Page) -> list[ResultTable]:
             top, separator = rules[i:i + 2]
             headers = [line for line in aligned if top < line[0]["top"] < separator]
             header = next(
-                (line for line in reversed(headers) if line[0]["text"].casefold() in _MODEL_HEADERS),
+                (line for line in reversed(headers)
+                 if any(word["text"].casefold() in _MODEL_HEADERS for word in line)),
                 None,
             )
             if header is None and len(headers) < 2:
                 continue
+
+            model_left = None
+            if header and header[0]["text"].casefold() not in _MODEL_HEADERS:
+                # Only strip a leading setup column when the body has one row group.
+                # Multi-group tables need a separate setup for each group.
+                if i != len(rules) - 3 or len(headers) < 2:
+                    continue
+                model_index = next(i for i, word in enumerate(header) if word["text"].casefold() in _MODEL_HEADERS)
+                model_word = header[model_index]
+                model_left = next((
+                    edge["x0"] for edge in page.vertical_edges
+                    if header[model_index - 1]["x1"] <= edge["x0"] <= model_word["x0"]
+                    and edge["top"] <= model_word["top"] <= edge["bottom"]
+                ), None)
+                if model_left is None:
+                    continue
 
             rows = []
             cells = ()
             bottom = separator
             for rule in rules[i + 2:]:
                 band = [line for line in aligned if bottom < line[0]["top"] < rule]
+                if model_left is not None:
+                    band = [[word for word in line if word["x0"] >= model_left] for line in band]
+                    band = [line for line in band if line]
                 if not band:
                     break
                 candidate = _read_cells(page, headers, header, rows + band)

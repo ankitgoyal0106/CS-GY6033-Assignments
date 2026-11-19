@@ -48,6 +48,18 @@ PAPERS = Path(__file__).resolve().parents[1] / "kdb" / "papers"
                 "SpatialVLA fine-tuned": (88.2, 89.9, 78.6, 55.5, 78.1),
             },
         ),
+        (
+            "2411.19650", 6, "Table 2",
+            ("Put Spoon on Towel", "Put Carrot on Plate", "Stack Green Block on Yellow Block",
+             "Put Eggplant in Yellow Basket", "Average"),
+            {
+                "RT-1-X": (0.0, 4.2, 0.0, 0.0, 1.1),
+                "Octo-Base": (15.8, 12.5, 0.0, 41.7, 17.5),
+                "Octo-Small": (41.7, 8.2, 0.0, 56.7, 26.7),
+                "OpenVLA": (4.2, 0.0, 0.0, 12.5, 4.2),
+                "Ours": (71.7, 50.8, 15.0, 67.5, 51.3),
+            },
+        ),
     ],
 )
 def test_ruled_table_preserves_every_model_column_and_score(paper, page_number, label, columns, matrix):
@@ -92,6 +104,10 @@ def test_tables_side_by_side_keep_their_own_cells(tmp_path):
         "Table 1": [("Alpha", "Pick", 10), ("Alpha", "Stack", 20)],
         "Table 2": [("Beta", "Pick", 30), ("Beta", "Stack", 40)],
     }
+
+
+def test_paper_local_model_label_cannot_resolve_to_a_global_row():
+    assert ingest.resolve_result_model_iri(None, "Ours", {"ours": {"https://example.com/models/ours"}}) is None
 
 
 def test_ingest_chunk_includes_table_layout_when_it_fits():

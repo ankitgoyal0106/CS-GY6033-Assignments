@@ -1205,7 +1205,12 @@ def known_entity_labels(
     return labels
 
 
+PAPER_LOCAL_MODEL_LABELS = {"ours", "ourmodel", "ourmethod", "ourbestmodel", "thiswork", "proposedmodel"}
+
+
 def resolve_result_model_iri(ctx: Context, name: str, labels: dict[str, set[str]]) -> str | None:
+    if normalize_name(name) in PAPER_LOCAL_MODEL_LABELS:
+        return None
     key = " ".join(name.casefold().split())
     candidates = [key]
     if key.endswith("(ours)"):
@@ -1258,7 +1263,7 @@ def add_model_from_evidence(
     paper: Paper, name: str, iri: str, source: dict, models: dict[str, dict], highlights: list[tuple[Quote, dict]],
 ) -> bool:
     name = name.strip()
-    if normalize_name(name) in {"ours", "ourmodel", "ourmethod", "ourbestmodel", "thiswork", "proposedmodel"}:
+    if normalize_name(name) in PAPER_LOCAL_MODEL_LABELS:
         return False
     evidence = locate_result_model(paper, name, source)
     if evidence is None:
