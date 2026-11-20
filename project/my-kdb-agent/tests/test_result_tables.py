@@ -110,6 +110,61 @@ def test_paper_local_model_label_cannot_resolve_to_a_global_row():
     assert ingest.resolve_result_model_iri(None, "Ours", {"ours": {"https://example.com/models/ours"}}) is None
 
 
+def test_benchmark_sections_require_matching_setup():
+    path = PAPERS / "2506.01844.pdf"
+    if not path.exists():
+        pytest.skip("requires the course-pinned PDF")
+    chunk, _ = next((chunk, prompt) for chunk, prompt in ingest.pdf_chunks(path) if 11 in chunk.pages)
+    sections = {t.section: t for t in chunk.tables if t.label == "Table 2" and t.page == 11}
+    assert set(sections) == {"LIBERO", "Meta-World"}
+    assert len(sections["LIBERO"].cells) == 40
+    assert len(sections["Meta-World"].cells) == 35
+    suites = ("Spatial", "Object", "Goal", "Long")
+    saved = ingest.ChunkFacts.model_validate({"table_setups": [{
+        "table": "Table 2", "page": 11, "suite": "LIBERO", "metric": "Success Rate",
+        "evidence": [{"page": 11, "quote": "Simulation benchmarks (LIBERO and Meta-World)."}],
+        "columns": [{"column": suite, "suite": f"LIBERO-{suite}"} for suite in suites],
+    }]})
+    used = set()
+    results = ingest.table_results(chunk, saved, used)
+    assert len(results) == 32
+    assert {r.suite for r in results} == {f"LIBERO-{suite}" for suite in suites}
+    assert [(r.suite, r.value) for r in results if r.model == "SmolVLA (0.24B)"] == [
+        ("LIBERO-Spatial", 87), ("LIBERO-Object", 93), ("LIBERO-Goal", 88), ("LIBERO-Long", 63),
+    ]
+    assert ingest.table_results(chunk, saved, used) == []
+
+
+def test_long_caption_is_matched_within_its_column():
+    path = PAPERS / "2505.06111.pdf"
+    if not path.exists():
+        pytest.skip("requires the course-pinned PDF")
+    with pdfplumber.open(path) as doc:
+        table, = [t for t in extract_result_tables(doc.pages[5]) if t.label == "Table I"]
+        assert len(table.cells) == 30
+        assert [c.value for c in table.cells if c.model == "OpenVLA" and not c.aggregate] == [
+            84.7, 88.4, 79.2, 53.7,
+        ]
+
+
+def test_grouped_model_uses_only_the_qualifier_above_the_row():
+    path = PAPERS / "2509.09674.pdf"
+    if not path.exists():
+        pytest.skip("requires the course-pinned PDF")
+    with pdfplumber.open(path) as doc:
+        bbox = max(find_quote(doc.pages[12], "17.3"), key=lambda box: box[1])
+    evidence = {"page": 13, "bbox": bbox, "value": "17.3"}
+    reference = "https://example.com/models/openvla-oft"
+    labels = {"openvlaoft": {reference}}
+    paper = ingest.Paper(path, "unused")
+    assert ingest.resolve_grouped_result_model(
+        paper, "OpenVLA-OFT (One-Trajectory SFT)", evidence, labels,
+    ) == reference
+    assert ingest.resolve_grouped_result_model(
+        paper, "OpenVLA-OFT (Full-Trajectory SFT)", evidence, labels,
+    ) is None
+
+
 def test_ingest_chunk_includes_table_layout_when_it_fits():
     path = PAPERS / "2409.12514.pdf"
     if not path.exists():

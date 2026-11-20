@@ -49,7 +49,7 @@ from .result_conditions import (
     EvaluationConditions, TableSetup, caption_metric, grounded_benchmark_conditions,
     is_collective_trial_count, setup_excerpts, setup_prose,
 )
-from .result_tables import TABLE_NUMBER, ResultTable, extract_result_tables, render_result_tables
+from .result_tables import TABLE_CAPTION_SEPARATOR, TABLE_NUMBER, ResultTable, extract_result_tables, render_result_tables
 
 logger = logging.getLogger(__name__)
 LOOKUP_REQUEST_LIMIT = 8
@@ -62,7 +62,8 @@ RESULT_TERM_KINDS = {
     "perturbation": "perturbations",
 }
 RESULT_TABLE_CAPTION = re.compile(
-    rf"\bTable[ \t]+{TABLE_NUMBER}[ \t]*[:.][ \t]*[^\n]*\b(?:results?|performance|success rates?|accuracy)\b",
+    rf"\bTable[ \t]+{TABLE_NUMBER}[ \t]*{TABLE_CAPTION_SEPARATOR}"
+    r"[ \t]*[^\n]*\b(?:results?|performance|success rates?|accuracy)\b",
     re.IGNORECASE,
 )
 
@@ -157,7 +158,9 @@ Extract information into these categories:
    For a structured table with one evaluation protocol across its model rows, return one
    table_setups record. Use its printed table label, page, shared conditions and one
    columns entry per task column. A column can override a shared condition. Copy verbatim
-   setup evidence from the active pages or the evaluation excerpts. Use trial counts only
+   setup evidence from the active pages or the evaluation excerpts. For blocks with an
+   explicit benchmark section, return one setup per section and name its benchmark.
+   Use trial counts only
    at the scope reported for each score. A total across several columns is not a per-score
    count. Python supplies the model names, scores and boxes for cells in a Structured block.
    Use results for prose and for tables whose setup differs by model row.
@@ -495,6 +498,11 @@ def table_results(
         candidates = [
             setup for setup in extracted.table_setups
             if setup.page == table.page and setup.table.strip().casefold() == table.label.casefold()
+            and (
+                table.section is None
+                or any(normalize_name(label or "") == normalize_name(table.section)
+                       for label in (setup.benchmark, setup.suite))
+            )
         ]
         if not candidates:
             logger.warning(
@@ -1251,7 +1259,11 @@ def locate_result_model(paper: Paper, name: str, result_evidence: dict) -> dict 
                     continue
                 if left - box[2] > 0.2:
                     between = page.crop((box[2] + 0.1, page.height - top, left - 0.1, page.height - bottom))
-                    text = re.sub(r"\[[\d,\s–-]+\]|\(ours\)", "", between.extract_text() or "", flags=re.I)
+                    text = re.sub(
+                        r"\[[\d,\s–-]+\]|\([^()]*,\s*\d{4}[a-z]?\)|\(ours\)",
+                        "", between.extract_text() or "", flags=re.I,
+                    )
+                    text = re.sub(r"^\s*(?:yes|no)\b", "", text, count=1, flags=re.I)
                     # Reject a partial name if more text appears before the numeric columns.
                     if not re.fullmatch(r"[\d\s.,%±+–—−*†‡()/-]*", text):
                         continue
@@ -1262,6 +1274,37 @@ def locate_result_model(paper: Paper, name: str, result_evidence: dict) -> dict 
     if len(matches) != 1:
         return None
     return {"sha256": paper.sha256, "page": page_number, "bbox": matches[0], "quote": name}
+
+
+def resolve_grouped_result_model(
+    paper: Paper, name: str, evidence: dict, labels: dict[str, set[str]],
+) -> str | None:
+    """Resolve a model qualified by a separately printed, ruled row-group heading."""
+    match = re.fullmatch(r"(.+?)\s+\(([^()]+)\)", name)
+    if match is None or "value" not in evidence:
+        return None
+    base, qualifier = match.groups()
+    iris = labels.get(normalize_name(base), set())
+    if len(iris) != 1:
+        return None
+    model_ref = locate_result_model(paper, base, evidence)
+    if model_ref is None:
+        return None
+    with pdfplumber.open(paper.pdf) as doc:
+        page = doc.pages[evidence["page"] - 1]
+        score_top = page.height - evidence["bbox"][3]
+        rules = {
+            round(edge["top"], 2): edge for edge in page.horizontal_edges
+            if edge["x0"] <= model_ref["bbox"][0] and edge["x1"] >= evidence["bbox"][2]
+            and edge["top"] <= score_top + 1
+        }
+        if len(rules) < 2:
+            return None
+        top, bottom = sorted(rules)[-2:]
+        left = max(rules[y]["x0"] for y in (top, bottom))
+        right = min(rules[y]["x1"] for y in (top, bottom))
+        heading = page.crop((left, top, right, bottom)).extract_text(x_tolerance=1)
+    return next(iter(iris)) if normalize_name(heading or "") == normalize_name(qualifier) else None
 
 
 def add_model_from_evidence(
@@ -1346,14 +1389,18 @@ def build_result_rows(
             logger.warning("Skipped result on page %s (%s, %s): unresolved model", fact.page, fact.model, fact.value)
             continue
         if model_iri not in model_iris:
-            if not add_model_from_evidence(paper, name, model_iri, evidence, pending_models, new_model_facts):
+            grouped = resolve_grouped_result_model(paper, name, evidence, labels)
+            if grouped is not None:
+                model_iri = grouped
+            elif not add_model_from_evidence(paper, name, model_iri, evidence, pending_models, new_model_facts):
                 logger.warning(
                     "Skipped result on page %s (%s, %s): model label could not be verified",
                     fact.page, fact.model, fact.value,
                 )
                 continue
-            model_iris.add(model_iri)
-            labels[normalize_name(name)] = {model_iri}
+            else:
+                model_iris.add(model_iri)
+                labels[normalize_name(name)] = {model_iri}
 
         # Distinguish results even when the same model
         # reports several measurements on one benchmark.

@@ -11,7 +11,8 @@ from pdfplumber.page import Page
 from pdfplumber.utils import cluster_objects
 
 TABLE_NUMBER = r"(?:[A-Z]?\d+(?:\.\d+)*|[IVXLCDM]+)"
-_CAPTION = re.compile(rf"^Table\s+({TABLE_NUMBER})\s*[:.](?:\s|$)", re.IGNORECASE)
+TABLE_CAPTION_SEPARATOR = r"[:.|∣]"
+_CAPTION = re.compile(rf"^Table\s+({TABLE_NUMBER})\s*{TABLE_CAPTION_SEPARATOR}(?:\s|$)", re.IGNORECASE)
 _EVALUATION = re.compile(
     r"\b(results?|performance|success rates?|accuracy|scores?|evaluation|compar(?:e|ing|ison))\b",
     re.IGNORECASE,
@@ -44,10 +45,15 @@ class ResultTable:
     caption: str
     page: int
     cells: tuple[ResultCell, ...]
+    section: str | None = None
 
 
-def _lines(words: list[Word]) -> list[list[Word]]:
-    return [sorted(line, key=lambda word: word["x0"]) for line in cluster_objects(words, "top", 2)]
+def _lines(words: list[Word], tolerance: float = 2) -> list[list[Word]]:
+    return [sorted(line, key=lambda word: word["x0"]) for line in cluster_objects(words, "top", tolerance)]
+
+
+def _line_y(line: list[Word]) -> float:
+    return (line[0]["top"] + line[0]["bottom"]) / 2
 
 
 def _center(word: Word) -> float:
@@ -58,26 +64,52 @@ def _text(words: list[Word]) -> str:
     return " ".join(word["text"] for word in words)
 
 
+def _caption_reaches_table(
+    lines: list[list[Word]], start: Word, table_top: float,
+) -> bool:
+    """Recognize long captions aligned with the table column."""
+    prior = start["top"]
+    for line in lines:
+        word = next((word for word in line if abs(word["x0"] - start["x0"]) <= 6), None)
+        if word is None or word["top"] <= prior:
+            continue
+        if word["top"] >= table_top or word["top"] - prior > 18:
+            break
+        if word["text"].casefold() in {"table", "fig.", "figure"}:
+            return False
+        prior = word["top"]
+    return 0 < table_top - prior <= 24
+
+
 def _caption(
     lines: list[list[Word]], left: float, right: float, top: float, bottom: float, width: float,
 ) -> tuple[str, str] | None:
     matches = []
     limit = width / 2 if right < width / 2 else width
-    start = max(left - 32, width / 2) if left >= width / 2 else left - 32
+    start = max(left - 32, width / 2) if left >= width / 2 else left - 48
     for line in lines:
         words = [word for word in line if start <= word["x0"] < limit]
-        if not words or abs(words[0]["x0"] - left) > 32:
-            continue
-        y = words[0]["top"]
-        gap = top - y if y < top else y - bottom
-        if not 0 <= gap <= 65:
-            continue
-        text = _text(words)
-        match = _CAPTION.match(text)
-        if match and _EVALUATION.search(text[match.end():]):
-            matches.append((gap, f"Table {match[1].upper()}", text))
+        for index, word in enumerate(words):
+            if word["text"].casefold() != "table":
+                continue
+            left_aligned = abs(word["x0"] - left) <= 32
+            centered = (
+                word["x0"] >= left - 48 and words[-1]["x1"] <= right + 48
+                and abs((word["x0"] + words[-1]["x1"] - left - right) / 2) <= 12
+            )
+            if not (left_aligned or centered):
+                continue
+            y = word["top"]
+            gap = top - y if y < top else y - bottom
+            longer = left_aligned and 65 < top - y <= 130 and _caption_reaches_table(lines, word, top)
+            if not (0 <= gap <= 65 or longer):
+                continue
+            text = _text(words[index:])
+            match = _CAPTION.match(text)
+            if match and _EVALUATION.search(text[match.end():]):
+                matches.append((not left_aligned, gap, f"Table {match[1].upper()}", text))
     if matches:
-        _, label, caption = min(matches)
+        _, _, label, caption = min(matches)
         return label, caption
     return None
 
@@ -178,8 +210,9 @@ def _wrapped_labels(
 
 def _read_cells(
     page: Page, headers: list[list[Word]], header: list[Word] | None, rows: list[list[Word]],
+    *, score_left: float = 0,
 ) -> tuple[ResultCell, ...]:
-    numeric = [_numbers(row) for row in rows]
+    numeric = [[(word, match) for word, match in _numbers(row) if _center(word) >= score_left] for row in rows]
     if not numeric or len(numeric[0]) < 2:
         return ()
     centers = [_center(word) for word, _ in numeric[0]]
@@ -226,6 +259,36 @@ def _read_cells(
     return tuple(cells)
 
 
+def _benchmark_sections(
+    page: Page, headers: list[list[Word]], body: list[Word],
+    caption: tuple[str, str],
+) -> list[ResultTable]:
+    """Read grids with a separate column header for each named benchmark."""
+    heading = next((line for line in headers if line[0]["text"].casefold() == "benchmark"), [])
+    model = next((word for word in heading if word["text"].casefold() in _MODEL_HEADERS), None)
+    if model is None:
+        return []
+
+    model_left = (heading[0]["x1"] + model["x0"]) / 2
+    lines = _lines(body, tolerance=4)
+    starts = [i for i, row in enumerate(lines) if _center(row[0]) < model_left]
+    tables = []
+    for start, end in zip(starts, starts[1:] + [len(lines)]):
+        row = lines[start]
+        section = _text([word for word in row if _center(word) < model_left])
+        header = [word for word in row if _center(word) >= model_left]
+        if len(header) < 2 or any(_SCORE.fullmatch(word["text"]) for word in row):
+            continue
+        score_left = header[0]["x0"] - (_center(header[1]) - _center(header[0])) / 4
+        rows = lines[start + 1:end]
+        if not rows or any(row[0]["x0"] >= score_left for row in rows):
+            continue
+        cells = _read_cells(page, [header], header, rows, score_left=score_left)
+        if cells:
+            tables.append(ResultTable(*caption, page.page_number, cells, section))
+    return tables
+
+
 def extract_result_tables(page: Page) -> list[ResultTable]:
     """Find ruled tables with aligned numeric columns and a nearby caption."""
     spans = defaultdict(set)
@@ -246,10 +309,11 @@ def extract_result_tables(page: Page) -> list[ResultTable]:
         if len(edges) < 3:
             continue
         rules = sorted(edges)
-        aligned = _lines([word for word in words if left - 1 <= word["x0"] and word["x1"] <= right + 1])
+        span_words = [word for word in words if left - 1 <= word["x0"] and word["x1"] <= right + 1]
+        aligned = _lines(span_words)
         for i in range(len(rules) - 2):
             top, separator = rules[i:i + 2]
-            headers = [line for line in aligned if top < line[0]["top"] < separator]
+            headers = [line for line in aligned if top < _line_y(line) < separator]
             header = next(
                 (line for line in reversed(headers)
                  if any(word["text"].casefold() in _MODEL_HEADERS for word in line)),
@@ -260,6 +324,12 @@ def extract_result_tables(page: Page) -> list[ResultTable]:
 
             model_left = None
             if header and header[0]["text"].casefold() not in _MODEL_HEADERS:
+                if header[0]["text"].casefold() == "benchmark":
+                    caption = _caption(lines, left, right, top, rules[-1], page.width)
+                    if caption:
+                        body = [word for word in span_words if separator < (word["top"] + word["bottom"]) / 2 < rules[-1]]
+                        tables.extend(_benchmark_sections(page, headers, body, caption))
+                    continue
                 # Only strip a leading setup column when the body has one row group.
                 # Multi-group tables need a separate setup for each group.
                 if i != len(rules) - 3 or len(headers) < 2:
@@ -278,7 +348,7 @@ def extract_result_tables(page: Page) -> list[ResultTable]:
             cells = ()
             bottom = separator
             for rule in rules[i + 2:]:
-                band = [line for line in aligned if bottom < line[0]["top"] < rule]
+                band = [line for line in aligned if bottom < _line_y(line) < rule]
                 if model_left is not None:
                     band = [[word for word in line if word["x0"] >= model_left] for line in band]
                     band = [line for line in band if line]
@@ -302,7 +372,7 @@ def render_result_tables(tables: list[ResultTable]) -> str:
     blocks = []
     for table in tables:
         rows = [
-            f"Structured {table.caption}",
+            f"Structured {table.caption}" + (f" [section: {table.section}]" if table.section else ""),
             "Each cell is quoted as value @ [x0,y0,x1,y1]. Coordinates use the PDF bottom-left origin.",
         ]
         for model, cells in groupby(table.cells, key=lambda cell: cell.model):
