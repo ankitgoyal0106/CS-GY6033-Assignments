@@ -159,9 +159,14 @@ Extract information into these categories:
    columns entry per task column. A column can override a shared condition. Copy verbatim
    setup evidence from the active pages or the evaluation excerpts. Use trial counts only
    at the scope reported for each score. A total across several columns is not a per-score
-   count. Python supplies the
-   exact model names, values and cell boxes. Use results for prose, unsupported table
-   layouts, aggregates, or tables whose setup differs by model row. Avoid repeating a
+   count. Python supplies the model names, scores and boxes for cells in a Structured block.
+   Use results for prose and for tables whose setup differs by model row.
+   If a printed results table has no Structured block, return its individual score cells
+   in results. Pair each model row with each evaluation column, including any group
+   heading, and carry the supported suite and task into the result. Verify the exact
+   point-estimate boxes with find_pdf_values. Prioritize individual task or suite scores
+   over overall averages. A table_setups record only supplies conditions for parsed
+   cells, so it does not capture scores from an unparsed table. Avoid repeating a
    structured cell in results when its setup already covers it.
 
 5. disputes:
