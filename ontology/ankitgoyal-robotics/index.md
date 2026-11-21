@@ -6,6 +6,14 @@
 * [Meta-World Medium](benchmarks/meta-world-medium.md) - a term
 * [Meta-World Very Hard](benchmarks/meta-world-very-hard.md) - a term
 * [Meta-World](benchmarks/meta-world.md) - a term
+* [RT-1 backgrounds](benchmarks/rt-1-backgrounds.md) - a term
+* [RT-1 distractors](benchmarks/rt-1-distractors.md) - a term
+* [RT-1 kitchen L1](benchmarks/rt-1-kitchen-l1.md) - a term
+* [RT-1 kitchen L2](benchmarks/rt-1-kitchen-l2.md) - a term
+* [RT-1 kitchen L3](benchmarks/rt-1-kitchen-l3.md) - a term
+* [RT-1 real-world evaluation](benchmarks/rt-1-real-world-evaluation.md) - a term
+* [RT-1 seen tasks](benchmarks/rt-1-seen-tasks.md) - a term
+* [RT-1 unseen tasks](benchmarks/rt-1-unseen-tasks.md) - a term
 * [TinyVLA real-robot evaluation](benchmarks/tinyvla-real-robot-evaluation.md) - a term
 * [TinyVLA single-arm tasks](benchmarks/tinyvla-single-arm-tasks.md) - a term
 * [Simulated Sawyer arm](embodiments/simulated-sawyer.md) - a term
