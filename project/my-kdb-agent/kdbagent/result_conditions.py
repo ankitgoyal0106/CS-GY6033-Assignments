@@ -35,6 +35,7 @@ class SetupQuote(BaseModel):
 class TableSetup(EvaluationConditions):
     table: str = Field(description="Exact table label, such as Table 2")
     page: int = Field(ge=1)
+    section: str | None = Field(default=None, description="Exact printed section label if the Structured block names one")
     metric: str | None = None
     columns: list[ColumnConditions] = Field(default_factory=list)
     evidence: list[SetupQuote] = Field(min_length=1, max_length=4)

@@ -22,6 +22,7 @@ _MODEL_HEADERS = {"model", "models", "method", "methods", "policy", "algorithm"}
 _NON_SCORE_HEADERS = {"param", "params", "parameters", "trials", "episodes", "samples", "rank", "count"}
 _AGGREGATE_HEADERS = {"avg", "average", "overall", "mean"}
 _SCORE_SUBHEADERS = {"sr", "success rate", "accuracy", "score"}
+_SETUP_HEADERS = {"evaluation setup", "evaluation setting", "setup", "setting", "protocol"}
 _DIRECTION = re.compile(r"\(?[↑↓]\)?")
 _CITATION = re.compile(r"\s*(?:\[\d+(?:\s*,\s*\d+)*\]|\([^()]*,\s*\d{4}[a-z]?\)|\(ours\))$", re.I)
 
@@ -169,6 +170,25 @@ def _grouped_labels(headers: list[list[Word]], centers: list[float], left: float
     return labels
 
 
+def _final_success_labels(
+    headers: list[list[Word]], centers: list[float], left: float,
+) -> list[str | None]:
+    """Keep final outcomes in tables with paired partial and final scores."""
+    if len(headers) < 2 or len(centers) < 4 or len(centers) % 2:
+        return []
+    labels = _column_labels(headers[-1], centers, left)
+    roles = [label.casefold() for label in labels]
+    if not all(
+        partial.startswith(("grasp ", "partial ")) and final in {"success", "final success", "success rate"}
+        for partial, final in zip(roles[::2], roles[1::2])
+    ):
+        return []
+    parents = _column_labels(headers[0], [(a + b) / 2 for a, b in zip(centers[::2], centers[1::2])], left)
+    if not all(parents) or len(set(parents)) != len(parents):
+        return []
+    return [label for parent in parents for label in (None, parent)]
+
+
 def _wrapped_labels(
     headers: list[list[Word]], header: list[Word], centers: list[float], left: float,
 ) -> list[str]:
@@ -210,7 +230,7 @@ def _wrapped_labels(
 
 def _read_cells(
     page: Page, headers: list[list[Word]], header: list[Word] | None, rows: list[list[Word]],
-    *, score_left: float = 0,
+    *, score_left: float = 0, final_success_only: bool = False,
 ) -> tuple[ResultCell, ...]:
     numeric = [[(word, match) for word, match in _numbers(row) if _center(word) >= score_left] for row in rows]
     if not numeric or len(numeric[0]) < 2:
@@ -227,7 +247,12 @@ def _read_cells(
         return ()
 
     left = centers[0] - (centers[1] - centers[0]) / 2
-    labels = _grouped_labels(headers, centers, left)
+    if final_success_only:
+        labels = _final_success_labels(headers, centers, left)
+        if not labels:
+            return ()
+    else:
+        labels = _grouped_labels(headers, centers, left)
     if not labels:
         if header is None:
             return ()
@@ -243,6 +268,8 @@ def _read_cells(
         if not model:
             return ()
         for label, (word, match) in zip(labels, numbers):
+            if label is None:
+                continue
             name = label.casefold().rstrip(".")
             if name in _NON_SCORE_HEADERS:
                 continue
@@ -289,6 +316,37 @@ def _benchmark_sections(
     return tables
 
 
+def _evaluation_sections(
+    page: Page, headers: list[list[Word]], header: list[Word], words: list[Word],
+    separator: float, bottom: float, right: float, caption: tuple[str, str],
+) -> list[ResultTable]:
+    """Use the printed setup within each ruled band, even when it spans rows."""
+    model = next(word for word in header if word["text"].casefold() in _MODEL_HEADERS)
+    model_left = model["x0"] - 1
+    if not any(_text([word for word in line if word["x1"] <= model_left]).casefold() in _SETUP_HEADERS
+               for line in headers):
+        return []
+
+    rules = sorted({separator, bottom} | {
+        round(edge["top"], 2) for edge in page.horizontal_edges
+        if separator < edge["top"] < bottom
+        and edge["x0"] <= model["x0"] and abs(edge["x1"] - right) <= 1
+    })
+    sections = []
+    for top, end in zip(rules, rules[1:]):
+        band = [word for word in words if top < (word["top"] + word["bottom"]) / 2 < end]
+        setup_lines = _lines([word for word in band if word["x1"] <= model_left])
+        title = " ".join(_text(line) for line in setup_lines)
+        if not title:
+            continue
+        rows = _lines([word for word in band if word["x0"] >= model_left])
+        cells = _read_cells(page, headers, header, rows, final_success_only=True)
+        if not cells:
+            return []
+        sections.append(ResultTable(*caption, page.page_number, cells, title))
+    return sections if len({section.section for section in sections}) == len(sections) else []
+
+
 def extract_result_tables(page: Page) -> list[ResultTable]:
     """Find ruled tables with aligned numeric columns and a nearby caption."""
     spans = defaultdict(set)
@@ -321,6 +379,16 @@ def extract_result_tables(page: Page) -> list[ResultTable]:
             )
             if header is None and len(headers) < 2:
                 continue
+
+            if header:
+                caption = _caption(lines, left, right, top, rules[-1], page.width)
+                if caption:
+                    sections = _evaluation_sections(
+                        page, headers, header, span_words, separator, rules[-1], right, caption
+                    )
+                    if sections:
+                        tables.extend(sections)
+                        continue
 
             model_left = None
             if header and header[0]["text"].casefold() not in _MODEL_HEADERS:

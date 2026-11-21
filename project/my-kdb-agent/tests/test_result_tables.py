@@ -270,3 +270,38 @@ def test_trial_scope_distinguishes_collective_total_from_per_result_count():
     assert is_collective_trial_count(setup)
     setup.evidence[0].quote = "We evaluate each model for 500 trials per task suite."
     assert not is_collective_trial_count(setup)
+
+
+def test_final_scores_remain_in_their_printed_evaluation_setup():
+    path = PAPERS / "2405.05941.pdf"
+    if not path.exists():
+        pytest.skip("requires the course-pinned PDF")
+    with pdfplumber.open(path) as document:
+        page = document.pages[18]
+        sections = {table.section: table for table in extract_result_tables(page) if table.label == "Table V"}
+        assert set(sections) == {"Real Eval", "SIMPLER Eval (Visual Matching)"}
+        assert {name: len(table.cells) for name, table in sections.items()} == {
+            "Real Eval": 12, "SIMPLER Eval (Visual Matching)": 12,
+        }
+        simulation = sections["SIMPLER Eval (Visual Matching)"]
+        assert [cell.value for cell in simulation.cells if cell.model == "Octo-Base"] == [0.125, 0.083, 0.0, 0.431]
+        assert [cell.value for cell in sections["Real Eval"].cells if cell.model == "Octo-Base"] == [
+            0.333, 0.25, 0.0, 0.233,
+        ]
+        assert len({cell.bbox for table in sections.values() for cell in table.cells}) == 24
+        for cell in simulation.cells:
+            assert list(cell.bbox) in find_quote(page, cell.quote)
+            assert not cell.column.startswith("Grasp ")
+
+    chunk = ingest.PdfChunk(path, [19], tables=list(sections.values()), setup_pages=[19])
+    data = ingest.ChunkFacts.model_validate({"table_setups": [{
+        "page": 19, "table": "Table V", "section": "SIMPLER Eval (Visual Matching)",
+        "benchmark": "SIMPLER", "suite": "SIMPLER", "embodiment": "WidowX 250",
+        "trials_reported": False,
+        "evidence": [{"page": 19, "quote": "SIMPLER Eval (Visual Matching)"}],
+    }]})
+    results = ingest.table_results(chunk, data, set())
+    assert len(results) == 12
+    assert {tuple(fact.cell_bbox) for fact in results} == {cell.bbox for cell in simulation.cells}
+    data.table_setups[0].section = None
+    assert ingest.table_results(chunk, data, set()) == []

@@ -158,10 +158,11 @@ Extract information into these categories:
    For a structured table with one evaluation protocol across its model rows, return one
    table_setups record. Use its printed table label, page, shared conditions and one
    columns entry per task column. A column can override a shared condition. Copy verbatim
-   setup evidence from the active pages or the evaluation excerpts. For blocks with an
-   explicit benchmark section, return one setup per section and name its benchmark.
-   Use trial counts only
-   at the scope reported for each score. A total across several columns is not a per-score
+   setup evidence from the active pages or the evaluation excerpts. If a block shows a
+   section label, copy it exactly into section and supply only that section's conditions.
+   Keep the benchmark field for an ontology benchmark. Real-world evaluation and
+   simulation may share tasks but have different setups. Use trial counts only at the
+   scope reported for each score. A total across several columns is not a per-score
    count. Python supplies the model names, scores and boxes for cells in a Structured block.
    Use results for prose and for tables whose setup differs by model row.
    If a printed results table has no Structured block, return its individual score cells
@@ -499,9 +500,10 @@ def table_results(
             setup for setup in extracted.table_setups
             if setup.page == table.page and setup.table.strip().casefold() == table.label.casefold()
             and (
-                table.section is None
-                or any(normalize_name(label or "") == normalize_name(table.section)
-                       for label in (setup.benchmark, setup.suite))
+                normalize_name(setup.section or "") == normalize_name(table.section or "")
+                if setup.section or table.section is None
+                else any(normalize_name(label or "") == normalize_name(table.section)
+                         for label in (setup.benchmark, setup.suite))
             )
         ]
         if not candidates:
