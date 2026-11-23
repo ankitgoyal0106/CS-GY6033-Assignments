@@ -649,6 +649,30 @@ def test_the_ask_agent_reads_rows_not_pages():
     assert {"query_objects", "get_object"} <= names and not {"list_pages", "read_page"} & names
 
 
+def test_ask_serializes_batched_lake_reads(ctx, monkeypatch):
+    query_objects = KdbTools.query_objects
+
+    def slow_query(tools, *args):
+        # Keep DuckDB busy while the tools from the same model response are scheduled.
+        tools.ctx.lake.con.execute("SELECT sum(sin(i)) FROM range(10000000) AS numbers(i)").fetchall()
+        return query_objects(tools, *args)
+
+    monkeypatch.setattr(KdbTools, "query_objects", slow_query)
+
+    def respond(messages, info):
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if not returned:
+            return ModelResponse(parts=[
+                ToolCallPart("query_objects", {"class_iri": MODEL}),
+                ToolCallPart("query_objects", {"class_iri": RESULT}),
+            ])
+        assert len(returned) == 2
+        assert all(part.content == {"rows": [], "more": False} for part in returned)
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"answerable": False})])
+
+    assert not ask.answer(ask.make_agent(FunctionModel(respond)), ctx, "Are there any test rows?").answerable
+
+
 def test_ask_rejects_oversized_tool_response_before_next_request(initialized, monkeypatch, capsys):
     path = initialized / "kdb.toml"
     path.write_text(path.read_text().replace("context = 32768", "context = 4096", 1))
@@ -666,6 +690,37 @@ def test_ask_rejects_oversized_tool_response_before_next_request(initialized, mo
     assert kdb(initialized, "ask", "What is the result?") == 1
     assert calls == [1]
     assert "more than the 3072 that fit a 4096-token context" in capsys.readouterr().err
+
+
+def test_ask_compacts_old_lookups_but_keeps_cited_evidence(ctx, monkeypatch):
+    iri = ctx.iri_base + "models/openvla"
+    row = {"iri": iri, "title": "OpenVLA", "description": "description " * 1000,
+           "evidence": [{"page": 1, "quote": QUOTE}]}
+    monkeypatch.setattr(KdbTools, "query_objects", lambda self, *args: [row] * 9)
+    monkeypatch.setattr(KdbTools, "get_object", lambda self, iri: row)
+    compacted = []
+
+    def respond(messages, info):
+        returns = [part for msg in messages for part in msg.parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart("get_object", {"iri": iri})])
+        citation, *lookups = returns
+        assert citation.content["evidence"] == [{"index": 0, "page": 1, "quote": QUOTE}]
+        if lookups:
+            assert "description" in lookups[-1].content["rows"][0]
+            for lookup in lookups[:-1]:
+                if "note" in lookup.content:
+                    assert lookup.content["more"]
+                    assert lookup.content["rows"][0] == {"iri": iri, "title": "OpenVLA", "evidence_count": 1}
+                    compacted.append(lookup.tool_call_id)
+        if len(lookups) < 4:
+            return ModelResponse(parts=[ToolCallPart("query_objects", {"class_iri": MODEL, "limit": 8})])
+        claim = {"text": "OpenVLA trained on 970k episodes.", "object": iri, "evidence": [0]}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"answerable": True, "claims": [claim]})])
+
+    answer = ask.answer(ask.make_agent(FunctionModel(respond)), ctx, "What did OpenVLA train on?", context=6144)
+    assert compacted
+    assert answer.claims[0].evidence == [0]
 
 
 def test_ask_tool_responses_bound_rows_and_keep_evidence_indexes(ctx, monkeypatch):
@@ -725,6 +780,14 @@ def test_the_ask_agent_sends_back_evidence_that_is_not_on_the_row(ctx, paper):
 
 def test_ask_cli_displays_sources_for_the_selected_evidence(initialized, paper, monkeypatch, capsys):
     import json
+    from urllib.parse import unquote, urlsplit
+
+    import pdfplumber
+    from kdbagent import citation_view
+
+    with pdfplumber.open(paper) as document:
+        quote_box, = ingest.find_pdf_boxes(document.pages[0], QUOTE)
+        value_box, = ingest.find_pdf_boxes(document.pages[0], "53.7")
 
     ctx = KL.open_context(initialized / "kdb.toml", initialized / "kdb")
     try:
@@ -737,8 +800,8 @@ def test_ask_cli_displays_sources_for_the_selected_evidence(initialized, paper, 
                 "iri": iri,
                 "title": "OpenVLA",
                 "evidence": [
-                    {"sha256": source.sha256, "page": 1, "bbox": [72, 680, 300, 694], "quote": QUOTE},
-                    {"sha256": source.sha256, "page": 1, "bbox": [72, 660, 300, 674], "value": "53.7"},
+                    {"sha256": source.sha256, "page": 1, "bbox": quote_box, "quote": QUOTE},
+                    {"sha256": source.sha256, "page": 1, "bbox": value_box, "value": "53.7"},
                 ],
             }],
         })
@@ -759,13 +822,124 @@ def test_ask_cli_displays_sources_for_the_selected_evidence(initialized, paper, 
         "  A benchmark paper (arXiv:2406.09246), PDF page 1\n    Printed value: 53.7\n"
     )
 
-    assert kdb(initialized, "ask", "--json", "What did OpenVLA report?") == 0
+    assert kdb(initialized, "ask", "--json", "What was the OpenVLA score?") == 0
     assert json.loads(capsys.readouterr().out)["claims"] == claims
 
 
-def test_commands_still_to_write_say_so(initialized, capsys):
-    assert kdb(initialized, "history") == 2
-    assert "not written yet" in capsys.readouterr().err
+    opened = []
+    monkeypatch.setattr(citation_view.webbrowser, "open", opened.append)
+    assert kdb(initialized, "ask", "--show", "--json", "Where is the OpenVLA evidence?") == 0
+    logged = capsys.readouterr()
+    assert json.loads(logged.out)["claims"] == claims
+    uri, = opened
+    view = Path(unquote(urlsplit(uri).path))
+    html = view.read_text()
+    assert str(view) in logged.err
+    assert html.count("data:image/png;base64,") == 2
+    assert "Region unavailable" not in html
+    assert "A benchmark paper (arXiv:2406.09246), PDF page 1" in html
+    assert "Printed value: 53.7" in html
+
+    def fail_if_opened(*args, **kwargs):
+        pytest.fail("History should read the SQLite file without loading the model or lake")
+
+    monkeypatch.setattr(config, "load", fail_if_opened)
+    monkeypatch.setattr(KL, "open_context", fail_if_opened)
+    assert kdb(initialized, "history") == 0
+    history_text = capsys.readouterr().out
+    assert (history_text.index("Where is the OpenVLA evidence?")
+            < history_text.index("What was the OpenVLA score?")
+            < history_text.index("What did OpenVLA report?"))
+    assert history_text.count("A benchmark paper (arXiv:2406.09246), PDF page 1") == 6
+    assert history_text.count("Printed value: 53.7") == 3
+    assert (initialized / "kdb-history.sqlite3").is_file()
+
+
+def test_ask_save_writes_a_grounded_analysis(initialized, paper, monkeypatch, capsys):
+    import json
+
+    root = initialized / "kdb"
+    config_path = initialized / "kdb.toml"
+    ctx = KL.open_context(config_path, root)
+    try:
+        source = ingest.register(ctx, paper)
+        tools = KdbTools(root)
+        text_box, = tools.find_quote(source.arxiv_id, 1, QUOTE).boxes
+        value_box, = tools.find_value(source.arxiv_id, 1, "53.7").boxes
+        unused_box, = tools.find_quote(source.arxiv_id, 1, RESULT_QUOTE).boxes
+        text_ref = {"sha256": source.sha256, "page": 1, "bbox": text_box, "quote": QUOTE}
+        value_ref = {"sha256": source.sha256, "page": 1, "bbox": value_box, "value": "53.7"}
+        unused_ref = {"sha256": source.sha256, "page": 1, "bbox": unused_box, "quote": RESULT_QUOTE}
+        model_iri = ctx.iri_base + "models/openvla"
+        second_iri = ctx.iri_base + "models/openvla-variant"
+        UpsertObjects().submit(ctx, {"class_iri": MODEL, "rows": [
+            {"iri": model_iri, "title": "OpenVLA", "evidence": [unused_ref, text_ref]},
+            {"iri": second_iri, "title": "OpenVLA variant", "evidence": [value_ref, text_ref]},
+        ]})
+    finally:
+        ctx.lake.close()
+
+    question = "What did the paper report about OpenVLA?"
+    claims = [
+        {"text": "OpenVLA trained on 970k episodes.", "object": model_iri, "evidence": [1, 1]},
+        {"text": "The OpenVLA variant scored 53.7.", "object": second_iri, "evidence": [0, 1]},
+    ]
+    monkeypatch.setattr(config, "model_from", lambda cfg: scripted({"answerable": True, "claims": claims})[0])
+    capsys.readouterr()
+    before = action_count(initialized)
+    assert kdb(initialized, "ask", "--save", question) == 1
+    assert "ground.highlight" in capsys.readouterr().err
+    assert action_count(initialized) == before
+
+    ctx = KL.open_context(config_path, root)
+    try:
+        output = root / "annotated" / paper.name
+        output.parent.mkdir(exist_ok=True)
+        assert highlight(paper, output, [(1, QUOTE, "text", text_box), (1, "53.7", "value", value_box)]) == [True, True]
+        RegisterMedia().submit(ctx, {
+            "path": f"annotated/{paper.name}", "origin": "test evidence", "annotates": source.sha256,
+        })
+    finally:
+        ctx.lake.close()
+
+    before = action_count(initialized)
+    assert kdb(initialized, "ask", "--save", "--json", question) == 0
+    saved = capsys.readouterr()
+    assert json.loads(saved.out)["claims"] == claims
+    iri = saved.err.strip().removeprefix("Saved analysis: ")
+    ctx = KL.open_context(config_path, root)
+    try:
+        tools = KdbTools(root, ctx=ctx)
+        row, = tools.query_objects(ask.ANALYSIS_CLASS)
+        assert row["iri"] == iri
+        assert row["question"] == question
+        assert row["answer"] == "\n".join(claim["text"] for claim in claims)
+        assert row["drew_on"] == [model_iri, second_iri]
+        assert row["evidence"] == [text_ref, value_ref]
+        checked = tools.check_pages([f"analyses/{iri}"])
+        assert checked.errors == checked.warnings == []
+    finally:
+        ctx.lake.close()
+
+    assert kdb(initialized, "ask", "--save", question) == 0
+    assert f"Saved analysis: {iri}" in capsys.readouterr().err
+    missing = {"answerable": False, "note": "The lake has no matching evaluation."}
+    monkeypatch.setattr(config, "model_from", lambda cfg: scripted(missing)[0])
+    assert kdb(initialized, "ask", "--save", "What is missing?") == 0
+    assert "Saving requires an answer with cited evidence." in capsys.readouterr().err
+    assert action_count(initialized) == before + 1
+    assert kdb(initialized, "history") == 0
+    history_text = capsys.readouterr().out
+    assert history_text.count(question) == 2
+    assert history_text.count(f"Saved analysis: {iri}") == 2
+    assert "The lake has no matching evaluation." in history_text
+
+
+def test_empty_history_does_not_create_database(initialized, capsys):
+    capsys.readouterr()
+    assert kdb(initialized, "history") == 0
+    assert "No questions in history yet." in capsys.readouterr().out
+    assert not (initialized / "kdb-history.sqlite3").exists()
 
 
 def test_a_missing_kdb_toml_says_to_copy_the_example(tmp_path, capsys):

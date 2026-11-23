@@ -7,6 +7,7 @@ folder next to it, so you can run it from anywhere inside your project.
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from kdb_tools.actions import Failed
 from kdb_tools.export import ExportError, export
 from pydantic_ai.exceptions import AgentRunError
 
-from . import ask, ingest
+from . import ask, citation_view, history, ingest
 from . import lake as KL
 
 
@@ -45,8 +46,6 @@ def main(argv: list[str] | None = None) -> int:
     root = args.kdb or toml.absolute().parent / "kdb"
     name = "lake init" if args.cmd == "lake" else args.cmd
     try:
-        if args.cmd == "history" or (args.cmd == "ask" and (args.show or args.save)):
-            raise NotImplementedError("the SQLite history, --show and --save")
         if args.cmd == "lake":
             for line in KL.init(toml, root, args.team):
                 print(line)
@@ -55,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"exported to {export(KL.lake_config(toml), root, args.out)}")
         elif args.cmd == "ingest":
             return _ingest(toml, root, args)
+        elif args.cmd == "history":
+            print(history.format_history(root))
         else:
             cfg = config.load(toml)
             guard.check(args.question, cfg.context)
@@ -62,10 +63,22 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 agent = ask.make_agent(config.model_from(cfg), config.settings_from(cfg))
                 out = ask.answer(agent, ctx, args.question, context=cfg.context)
-                output = out.model_dump_json(indent=1) if args.json else ask.format_answer(out, ctx)
+                answer_text = ask.format_answer(out, ctx)
+                saved = ask.save_answer(out, ctx, args.question) if args.save else None
+                preview = citation_view.create(out, ctx) if args.show else None
             finally:
                 ctx.lake.close()
-            print(output)
+            print(out.model_dump_json(indent=1) if args.json else answer_text)
+            if args.save:
+                print(f"Saved analysis: {saved}" if saved else "Saving requires an answer with cited evidence.",
+                      file=sys.stderr)
+            try:
+                history.record(root, args.question, answer_text, saved)
+            except sqlite3.Error as e:
+                print(f"kdb ask: could not record history: {e}", file=sys.stderr)
+            if preview is not None:
+                print(f"Highlighted evidence: {preview}", file=sys.stderr)
+                citation_view.open_preview(preview)
     except NotImplementedError as e:
         print(f"kdb {name}: not written yet: {e}", file=sys.stderr)
         return 2
@@ -77,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     except AgentRunError as e:  # the model gave up, ran out of retries or hit a usage limit
         print(f"kdb {name}: the model run failed: {e}", file=sys.stderr)
         return 1
-    except (KL.LakeError, ExportError, Failed, config.ConfigError, guard.PromptTooLong, duckdb.Error) as e:
+    except (KL.LakeError, ExportError, Failed, config.ConfigError, guard.PromptTooLong, duckdb.Error, sqlite3.Error) as e:
         print(f"kdb {name}: {e}", file=sys.stderr)
         return 1
     return 0

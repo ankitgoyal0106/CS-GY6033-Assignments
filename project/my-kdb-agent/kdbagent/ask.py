@@ -4,16 +4,23 @@ The agent searches rows in the lake, and every answer claim names the row and ev
 entries that support it. The validator sends back a claim
 whose row or evidence entry does not exist. The agent cannot write: it has no action tools.
 
-Remaining commands: --show, --save and the SQLite history.
+The CLI can save the validated answer as an Analysis after the agent finishes.
 """
 
 from __future__ import annotations
 
 import functools
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated
 
-from kdb_tools.actions import Context
+from kdb_tools import ground
+from kdb_tools.actions import Context, Failed
+from kdb_tools.actions.objects import UpsertObjects
 from kdb_tools.media import lookup
+from kdb_tools.report import Report
 from kdb_tools.tools import KdbTools, ToolInputError
 from kdb_tools.validate import normalize_name
 from pydantic import BaseModel, Field
@@ -25,13 +32,13 @@ from .request_guard import request_size_guard
 INSTRUCTIONS = """\
 Answer the question using only rows and evidence returned by the lake tools.
 
-For scores or benchmark comparisons, start with search_results and supply the model, suite,
-or benchmark named in the question. For other questions, use narrow exact filters with
+For scores or benchmark comparisons, start with search_results and supply all applicable model,
+suite, and benchmark filters known from the question. For other questions, use narrow exact filters with
 query_objects. Use list_classes when you need a class IRI. Use get_object to read evidence
 for promising rows. It returns a window of evidence; use its next_evidence_offset to read
 another window when needed. Evidence entries keep their original indexes.
-If a query returns nothing, check other known names or identifiers before concluding that
-the lake lacks the information.
+Reuse tool results that already answer the question. If a query returns nothing, check other known
+names or identifiers before concluding that the lake lacks the information.
 
 Keep papers, model variants, benchmark suites, metrics, and evaluation setups distinct. When a
 question names a paper or table, use results and evidence from that source. Report each result
@@ -48,6 +55,7 @@ claims, and use note to say which information is missing from the lake.
 
 
 RESULT_CLASS = "https://kdb.aegean.ai/vla/classes/result"
+ANALYSIS_CLASS = "https://kdb.aegean.ai/vla/classes/analysis"
 ROW_LIMIT = 8
 EVIDENCE_LIMIT = 6
 TEXT_LIMIT = 400
@@ -134,14 +142,15 @@ def make_agent(model, settings: dict | None = None, retries: int = 2) -> Agent[K
         """Every class with its status and the table that holds its rows."""
         return ctx.deps.list_classes()
 
-    @agent.tool
+    # These tools share the run's DuckDB connection, so their reads cannot overlap.
+    @agent.tool(sequential=True)
     @_retry
     def query_objects(ctx: RunContext[KdbTools], class_iri: str, where: dict[str, str] | None = None,
                       limit: RowLimit = 5) -> dict:
         """Summarize rows whose fields equal where, with a flag if there are more matches."""
         return _summaries(ctx.deps, class_iri, where or {}, limit)
 
-    @agent.tool
+    @agent.tool(sequential=True)
     @_retry
     def search_results(ctx: RunContext[KdbTools], model: str | None = None, benchmark: str | None = None,
                        suite: str | None = None, limit: RowLimit = 8) -> dict:
@@ -151,7 +160,7 @@ def make_agent(model, settings: dict | None = None, retries: int = 2) -> Agent[K
         filters = _result_filters(ctx.deps.ctx, model, benchmark, suite)
         return _summaries(ctx.deps, RESULT_CLASS, filters, limit)
 
-    @agent.tool
+    @agent.tool(sequential=True)
     @_retry
     def get_object(ctx: RunContext[KdbTools], iri: str, evidence_offset: EvidenceOffset = 0) -> dict | None:
         """Read a row summary and up to six evidence entries, with their original indexes."""
@@ -190,7 +199,7 @@ def answer(agent: Agent[KdbTools, Answer], ctx: Context, question: str, *, conte
     return agent.run_sync(
         question,
         deps=KdbTools(ctx.root, ctx=ctx),
-        capabilities=[request_size_guard(context)],
+        capabilities=[request_size_guard(context, compact_lookups=("query_objects", "search_results"))],
     ).output
 
 
@@ -204,18 +213,66 @@ def format_answer(answer: Answer, ctx: Context) -> str:
     sections = []
     for claim in answer.claims:
         lines = [claim.text]
-        row = tools.get_object(claim.object) or {}
-        entries = row.get("evidence") or []
-        for index in dict.fromkeys(claim.evidence):
-            if 0 <= index < len(entries):
-                lines.append(_format_citation(ctx, entries[index]))
+        for index, entry in cited_entries(tools, claim):
+            if entry is not None:
+                lines.append(format_citation(ctx, entry))
             else:
                 lines.append(f"  Evidence entry {index} is unavailable for {claim.object}.")
         sections.append("\n".join(lines))
     return "\n\n".join(sections)
 
 
-def _format_citation(ctx: Context, entry: dict) -> str:
+def cited_entries(tools: KdbTools, claim: Claim):
+    row = tools.get_object(claim.object) or {}
+    entries = row.get("evidence") or []
+    for index in dict.fromkeys(claim.evidence):
+        yield index, entries[index] if 0 <= index < len(entries) else None
+
+
+def save_answer(answer: Answer, ctx: Context, question: str) -> str | None:
+    """Store an answer and the source evidence selected by its claims."""
+    if not answer.answerable or not answer.claims:
+        return None
+
+    tools = KdbTools(ctx.root, ctx=ctx)
+    evidence = {}
+    for claim in answer.claims:
+        for index, entry in cited_entries(tools, claim):
+            if entry is None:
+                raise Failed([f"Evidence entry {index} is unavailable for {claim.object}."])
+            evidence[json.dumps(entry, sort_keys=True)] = entry
+
+    row = {
+        "title": question,
+        "question": question,
+        "answer": "\n".join(claim.text for claim in answer.claims),
+        "drew_on": list(dict.fromkeys(claim.object for claim in answer.claims)),
+        "evidence": list(evidence.values()),
+    }
+    digest = hashlib.sha256(json.dumps(row, sort_keys=True).encode("utf-8")).hexdigest()
+    iri = row["iri"] = f"{ctx.iri_base}analyses/{digest}"
+    params = {"class_iri": ANALYSIS_CLASS, "rows": [row]}
+    action = UpsertObjects()
+    plan = action.dry_run(ctx, params)
+
+    report = Report("okf-ground")
+    with TemporaryDirectory(prefix="kdb-analysis-") as folder:
+        media = ground.Media(ctx.lake, ctx.store, Path(folder))
+        library = ground.Library()
+        try:
+            checked = ground.check_value(media, library, "evidence", row["evidence"], f"analyses/{iri}", report)
+        finally:
+            library.close()
+    if report.errors:
+        raise Failed([f"{finding.rule}: {finding.message}" for finding in report.findings if finding.level == "error"])
+    if checked != len(evidence):
+        raise Failed(["Some cited evidence could not be grounded."])
+
+    action.submit(ctx, params, plan)
+    return iri
+
+
+def format_citation(ctx: Context, entry: dict) -> str:
     sha256 = entry["sha256"]
     paper = ctx.lake.con.execute(
         "SELECT title, arxiv_id FROM papers WHERE media = ? ORDER BY iri LIMIT 1",

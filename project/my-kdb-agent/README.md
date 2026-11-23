@@ -107,8 +107,10 @@ Contested claims are rows too. The instructions and the chunking are yours to im
 
 For `ask`, `query_objects` compares columns with plain equality and returns at most 50 rows unless
 you ask for more. Add tools that search: by condition term, by benchmark, or with SQL over the
-tables. Printing the citations, `--show`, `--save` and the SQLite history are yours too. `kdb
-history` says so until you write them.
+tables.
+
+`kdb history` lists completed questions, answers and citations from `kdb-history.sqlite3`,
+next to the `kdb` directory. Answers filed with `ask --save` include their Analysis IRI.
 
 ## Submitting
 
