@@ -34,6 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--checkpoint-dir", type=Path, help="save and resume completed PDF extraction chunks here")
     a = sub.add_parser("ask", help="answer a question from the lake")
     a.add_argument("question")
+    a.add_argument("--json", action="store_true", help="print the raw answer and evidence indexes")
     a.add_argument("--show", action="store_true", help="show each cited region with its highlight")
     a.add_argument("--save", action="store_true", help="file the answer back into the lake as an Analysis row")
     e = sub.add_parser("export", help="write the lake into a folder to submit, such as your shared Drive folder")
@@ -61,9 +62,10 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 agent = ask.make_agent(config.model_from(cfg), config.settings_from(cfg))
                 out = ask.answer(agent, ctx, args.question, context=cfg.context)
+                output = out.model_dump_json(indent=1) if args.json else ask.format_answer(out, ctx)
             finally:
                 ctx.lake.close()
-            print(out.model_dump_json(indent=1))  # yours: print each claim with its paper, page and quote
+            print(output)
     except NotImplementedError as e:
         print(f"kdb {name}: not written yet: {e}", file=sys.stderr)
         return 2

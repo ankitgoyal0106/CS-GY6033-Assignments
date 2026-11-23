@@ -6,7 +6,7 @@ row and the entries of that row's evidence that support it. The validator sends 
 whose row or evidence entry does not exist. The agent cannot write: it has no action tools.
 
 What is yours: better instructions, tools that search (by condition term, by benchmark, or with
-SQL over the tables), printing the citations, --show, --save and the SQLite history.
+SQL over the tables), --show, --save and the SQLite history.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 
 from kdb_tools.actions import Context
+from kdb_tools.media import lookup
 from kdb_tools.tools import KdbTools, ToolInputError
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry, RunContext
@@ -95,3 +96,43 @@ def answer(agent: Agent[KdbTools, Answer], ctx: Context, question: str, *, conte
         deps=KdbTools(ctx.root, ctx=ctx),
         capabilities=[request_size_guard(context)],
     ).output
+
+
+
+def format_answer(answer: Answer, ctx: Context) -> str:
+    """Render each claim with the sources its validated evidence indexes select."""
+    if not answer.answerable or not answer.claims:
+        return answer.note or "The lake has no evidence to answer this question."
+
+    tools = KdbTools(ctx.root, ctx=ctx)
+    sections = []
+    for claim in answer.claims:
+        lines = [claim.text]
+        row = tools.get_object(claim.object) or {}
+        entries = row.get("evidence") or []
+        for index in dict.fromkeys(claim.evidence):
+            if 0 <= index < len(entries):
+                lines.append(_format_citation(ctx, entries[index]))
+            else:
+                lines.append(f"  Evidence entry {index} is unavailable for {claim.object}.")
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections)
+
+
+def _format_citation(ctx: Context, entry: dict) -> str:
+    sha256 = entry["sha256"]
+    paper = ctx.lake.con.execute(
+        "SELECT title, arxiv_id FROM papers WHERE media = ? ORDER BY iri LIMIT 1",
+        [sha256],
+    ).fetchone()
+    if paper is not None:
+        title, arxiv_id = paper
+        source = f"{title} (arXiv:{arxiv_id})" if arxiv_id else title
+    else:
+        media = lookup(ctx.lake, sha256) or {}
+        source = media.get("name") or sha256
+
+    citation = f"  {source}, PDF page {entry['page']}"
+    if "quote" in entry:
+        return f'{citation}\n    "{entry["quote"]}"'
+    return f"{citation}\n    Printed value: {entry['value']}"

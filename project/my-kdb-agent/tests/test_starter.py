@@ -696,6 +696,46 @@ def test_the_ask_agent_sends_back_evidence_that_is_not_on_the_row(ctx, paper):
     assert any("evidence[3]" in str(s) for s in seen) and any("made-up" in str(s) for s in seen)
 
 
+def test_ask_cli_displays_sources_for_the_selected_evidence(initialized, paper, monkeypatch, capsys):
+    import json
+
+    ctx = KL.open_context(initialized / "kdb.toml", initialized / "kdb")
+    try:
+        source = ingest.register(ctx, paper)
+        ingest.write_paper_row(ctx, source, "A benchmark paper")
+        iri = ctx.iri_base + "models/openvla"
+        UpsertObjects().submit(ctx, {
+            "class_iri": MODEL,
+            "rows": [{
+                "iri": iri,
+                "title": "OpenVLA",
+                "evidence": [
+                    {"sha256": source.sha256, "page": 1, "bbox": [72, 680, 300, 694], "quote": QUOTE},
+                    {"sha256": source.sha256, "page": 1, "bbox": [72, 660, 300, 674], "value": "53.7"},
+                ],
+            }],
+        })
+    finally:
+        ctx.lake.close()
+
+    capsys.readouterr()
+    claims = [
+        {"text": "OpenVLA was trained on 970k robot episodes.", "object": iri, "evidence": [0]},
+        {"text": "OpenVLA recorded 53.7.", "object": iri, "evidence": [1]},
+    ]
+    monkeypatch.setattr(config, "model_from", lambda cfg: scripted({"answerable": True, "claims": claims})[0])
+    assert kdb(initialized, "ask", "What did OpenVLA report?") == 0
+    assert capsys.readouterr().out == (
+        f"{claims[0]['text']}\n"
+        f'  A benchmark paper (arXiv:2406.09246), PDF page 1\n    "{QUOTE}"\n\n'
+        f"{claims[1]['text']}\n"
+        "  A benchmark paper (arXiv:2406.09246), PDF page 1\n    Printed value: 53.7\n"
+    )
+
+    assert kdb(initialized, "ask", "--json", "What did OpenVLA report?") == 0
+    assert json.loads(capsys.readouterr().out)["claims"] == claims
+
+
 def test_commands_still_to_write_say_so(initialized, capsys):
     assert kdb(initialized, "history") == 2
     assert "not written yet" in capsys.readouterr().err
