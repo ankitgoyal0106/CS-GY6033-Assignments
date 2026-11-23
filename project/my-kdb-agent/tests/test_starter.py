@@ -657,15 +657,42 @@ def test_ask_rejects_oversized_tool_response_before_next_request(initialized, mo
     def respond(messages, info):
         calls.append(1)
         if len(calls) == 1:
-            return ModelResponse(parts=[ToolCallPart("get_object", {"iri": "https://example.org/result"})])
+            return ModelResponse(parts=[ToolCallPart("list_classes", {})])
         pytest.fail("The oversized follow-up request reached the model")
 
     monkeypatch.setattr(config, "model_from", lambda cfg: FunctionModel(respond))
-    monkeypatch.setattr(KdbTools, "get_object", lambda self, iri: {"iri": iri, "description": "evidence " * 2500})
+    monkeypatch.setattr(KdbTools, "list_classes", lambda self: [{"description": "evidence " * 2500}])
 
     assert kdb(initialized, "ask", "What is the result?") == 1
     assert calls == [1]
     assert "more than the 3072 that fit a 4096-token context" in capsys.readouterr().err
+
+
+def test_ask_tool_responses_bound_rows_and_keep_evidence_indexes(ctx, monkeypatch):
+    iri = ctx.iri_base + "models/openvla"
+    quote = "evidence " * 1000
+    refs = [{"page": page, "quote": quote} for page in range(1, 101)]
+    row = {"iri": iri, "title": "OpenVLA", "description": quote, "evidence": refs}
+    monkeypatch.setattr(KdbTools, "query_objects", lambda self, *args: [row] * 9)
+    monkeypatch.setattr(KdbTools, "get_object", lambda self, iri: row)
+
+    def respond(messages, info):
+        tool = next((part for part in messages[-1].parts if isinstance(part, ToolReturnPart)), None)
+        if tool is None:
+            return ModelResponse(parts=[ToolCallPart("query_objects", {"class_iri": MODEL, "limit": 8})])
+        if tool.tool_name == "query_objects":
+            assert tool.content["more"]
+            assert len(tool.content["rows"]) == 8
+            assert all("evidence" not in item for item in tool.content["rows"])
+            assert len(tool.content["rows"][0]["description"]) <= 401
+            return ModelResponse(parts=[ToolCallPart("get_object", {"iri": iri, "evidence_offset": 9})])
+        assert tool.content["evidence_count"] == 100
+        assert [ref["index"] for ref in tool.content["evidence"]] == list(range(9, 15))
+        assert tool.content["next_evidence_offset"] == 15
+        assert len(tool.content["evidence"][0]["quote"]) <= 401
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"answerable": False})])
+
+    assert not ask.answer(ask.make_agent(FunctionModel(respond)), ctx, "What was the result?").answerable
 
 
 def test_the_ask_agent_sends_back_evidence_that_is_not_on_the_row(ctx, paper):

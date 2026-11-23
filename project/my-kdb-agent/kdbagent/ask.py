@@ -1,32 +1,104 @@
 """ask "<question>": answer from your lake alone, citing evidence for every sentence.
 
-What the starter does: an agent that reads the rows of the VLA tables with three tools from
-kdb-tools (list_classes, query_objects and get_object), and an answer whose every claim names a
-row and the entries of that row's evidence that support it. The validator sends back a claim
+The agent searches rows in the lake, and every answer claim names the row and evidence
+entries that support it. The validator sends back a claim
 whose row or evidence entry does not exist. The agent cannot write: it has no action tools.
 
-What is yours: better instructions, tools that search (by condition term, by benchmark, or with
-SQL over the tables), --show, --save and the SQLite history.
+Remaining commands: --show, --save and the SQLite history.
 """
 
 from __future__ import annotations
 
 import functools
+from typing import Annotated
 
 from kdb_tools.actions import Context
 from kdb_tools.media import lookup
 from kdb_tools.tools import KdbTools, ToolInputError
+from kdb_tools.validate import normalize_name
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry, RunContext
 
+from .ingest import known_entity_labels, resolve_ontology_iri, result_term_folders
 from .request_guard import request_size_guard
 
-INSTRUCTIONS = (
-    "You answer questions using only a lake of rows about vision-language-action robot models: papers, models, "
-    "datasets, training links and results. List the classes, query the rows you need, and write each sentence of "
-    "the answer as a claim that names one row by its iri and the indexes of the entries of its evidence that "
-    "support it. If the rows do not contain the answer, set answerable to false."
-)  # yours to improve
+INSTRUCTIONS = """\
+Answer the question using only rows and evidence returned by the lake tools.
+
+For scores or benchmark comparisons, start with search_results and supply the model, suite,
+or benchmark named in the question. For other questions, use narrow exact filters with
+query_objects. Use list_classes when you need a class IRI. Use get_object to read evidence
+for promising rows. It returns a window of evidence; use its next_evidence_offset to read
+another window when needed. Evidence entries keep their original indexes.
+If a query returns nothing, check other known names or identifiers before concluding that
+the lake lacks the information.
+
+Keep papers, model variants, benchmark suites, metrics, and evaluation setups distinct. When a
+question names a paper or table, use results and evidence from that source. Report each result
+with the relevant metric, units, and setup. For a comparison, use a separate claim for each
+supporting row. A ranking requires coverage of the relevant results.
+
+Write one sentence per claim. Give the exact row IRI and the zero-based indexes of the evidence
+entries that directly support that sentence. For a name expansion or definition, select an
+entry that spells it out. For a score, select the entry that records that score.
+
+If the retrieved evidence cannot answer the question, set answerable to false, return no
+claims, and use note to say which information is missing from the lake.
+"""
+
+
+RESULT_CLASS = "https://kdb.aegean.ai/vla/classes/result"
+ROW_LIMIT = 8
+EVIDENCE_LIMIT = 6
+TEXT_LIMIT = 400
+RowLimit = Annotated[int, Field(ge=1, le=ROW_LIMIT)]
+EvidenceOffset = Annotated[int, Field(ge=0)]
+
+
+def _short_text(value):
+    return value[:TEXT_LIMIT] + "…" if isinstance(value, str) and len(value) > TEXT_LIMIT else value
+
+
+def _row_summary(row: dict) -> dict:
+    fields = ("iri", "title", "type", "aliases", "description", "arxiv_id", "media", "model",
+              "dataset", "task", "benchmark", "suite", "embodiment", "perturbation",
+              "metric", "value", "trials", "trials_reported", "role", "collection", "embodiments",
+              "tasks", "modalities", "model_class", "version", "claim", "disputed_by", "question", "answer")
+    summary = {field: _short_text(row[field]) for field in fields if row.get(field) is not None}
+    for field, value in summary.items():
+        if isinstance(value, list):
+            summary[field] = [_short_text(item) for item in value[:ROW_LIMIT]]
+    summary["evidence_count"] = len(row.get("evidence") or [])
+    return summary
+
+
+def _summaries(tools: KdbTools, class_iri: str, where: dict[str, str], limit: int) -> dict:
+    rows = tools.query_objects(class_iri, where, limit + 1)
+    return {"rows": [_row_summary(row) for row in rows[:limit]], "more": len(rows) > limit}
+
+
+def _result_filters(ctx: Context, model: str | None, benchmark: str | None, suite: str | None) -> dict[str, str]:
+    filters = {}
+    if model:
+        labels = known_entity_labels(ctx, "models", {})
+        matches = labels.get(normalize_name(model), set())
+        if any(model in iris for iris in labels.values()):
+            matches = {model}
+        if len(matches) != 1:
+            raise ToolInputError(f"Model {model!r} did not identify exactly one stored row. Use its title, alias, or IRI.")
+        filters["model"] = next(iter(matches))
+
+    folders = result_term_folders(ctx.root)
+    for field, label in (("benchmark", benchmark), ("suite", suite)):
+        if label:
+            folder, *extensions = folders[field]
+            try:
+                filters[field] = resolve_ontology_iri(ctx.root / "ontology", folder, label, *extensions)
+            except ValueError as exc:
+                raise ToolInputError(str(exc)) from exc
+    if not filters:
+        raise ToolInputError("Supply a model, benchmark, or suite to search for results.")
+    return filters
 
 
 class Claim(BaseModel):
@@ -52,7 +124,7 @@ def _retry(fn):
 
 
 def make_agent(model, settings: dict | None = None, retries: int = 2) -> Agent[KdbTools, Answer]:
-    """Add your own tools with @agent.tool; query_objects returns at most 50 rows unless asked for more."""
+    """Build the read-only ask agent with bounded row and evidence lookups."""
     agent = Agent(model, deps_type=KdbTools, output_type=Answer, instructions=INSTRUCTIONS, retries=retries,
                   model_settings=settings or None)
 
@@ -65,15 +137,39 @@ def make_agent(model, settings: dict | None = None, retries: int = 2) -> Agent[K
     @agent.tool
     @_retry
     def query_objects(ctx: RunContext[KdbTools], class_iri: str, where: dict[str, str] | None = None,
-                      limit: int = 50) -> list[dict]:
-        """Rows of a class's table. where maps column names to values the column must equal, compared as text."""
-        return ctx.deps.query_objects(class_iri, where, limit)
+                      limit: RowLimit = 5) -> dict:
+        """Summarize rows whose fields equal where, with a flag if there are more matches."""
+        return _summaries(ctx.deps, class_iri, where or {}, limit)
 
     @agent.tool
     @_retry
-    def get_object(ctx: RunContext[KdbTools], iri: str) -> dict | None:
-        """The row with this iri, from whichever class's table holds it, or null."""
-        return ctx.deps.get_object(iri)
+    def search_results(ctx: RunContext[KdbTools], model: str | None = None, benchmark: str | None = None,
+                       suite: str | None = None, limit: RowLimit = 8) -> dict:
+        """Find scores by model, benchmark, or suite using a stored title, alias, or IRI."""
+        if ctx.deps.ctx is None:
+            raise ToolInputError("Result search requires a lake.")
+        filters = _result_filters(ctx.deps.ctx, model, benchmark, suite)
+        return _summaries(ctx.deps, RESULT_CLASS, filters, limit)
+
+    @agent.tool
+    @_retry
+    def get_object(ctx: RunContext[KdbTools], iri: str, evidence_offset: EvidenceOffset = 0) -> dict | None:
+        """Read a row summary and up to six evidence entries, with their original indexes."""
+        row = ctx.deps.get_object(iri)
+        if row is None:
+            return None
+        references = row.get("evidence") or []
+        end = evidence_offset + EVIDENCE_LIMIT
+        evidence = [
+            {"index": index,
+             **{key: _short_text(ref[key]) for key in ("sha256", "page", "quote", "value") if key in ref}}
+            for index, ref in enumerate(references[evidence_offset:end], evidence_offset)
+        ]
+        return {
+            **_row_summary(row),
+            "evidence": evidence,
+            "next_evidence_offset": end if end < len(references) else None,
+        }
 
     @agent.output_validator
     def claims_cite_real_evidence(ctx: RunContext[KdbTools], answer: Answer) -> Answer:
