@@ -28,7 +28,7 @@ from kdb_tools.export import restore
 from kdb_tools.lake import COMPOSE, Lake, load_config, store_for
 from kdb_tools.report import Report
 from kdb_tools.seed import seed_action
-from kdb_tools.tools import KdbTools
+from kdb_tools.tools import KdbTools, ToolInputError
 from kdbagent import ask, cli, disputes, history, ingest
 from kdbagent import lake as KL
 
@@ -649,6 +649,142 @@ def test_the_ask_agent_reads_rows_not_pages():
     agent = ask.make_agent(scripted({"answerable": False})[0])
     names = {name for ts in agent.toolsets for name in getattr(ts, "tools", {})}
     assert {"query_objects", "get_object"} <= names and not {"list_pages", "read_page"} & names
+
+
+def test_ask_search_results_by_paper_returns_matching_evidence_indexes(ctx, paper):
+    seed_robotics_terms(ctx)
+    other_pdf = paper.with_name("2310.08864.pdf")
+    other_pdf.write_bytes(paper.read_bytes() + b"\n")
+    first = ingest.register(ctx, paper)
+    second = ingest.register(ctx, other_pdf)
+    ingest.write_paper_row(ctx, first, "First benchmark paper")
+    ingest.write_paper_row(ctx, second, "Second benchmark paper")
+    model = ctx.iri_base + "models/openvla"
+    UpsertObjects().submit(ctx, {"class_iri": MODEL, "rows": [{"iri": model, "title": "OpenVLA"}]})
+
+    bbox, = KdbTools(ctx.root).find_value(first.arxiv_id, 1, "53.7").boxes
+    cite_first = {"sha256": first.sha256, "page": 1, "bbox": bbox, "value": "53.7"}
+    cite_second = {**cite_first, "sha256": second.sha256}
+    row = {
+        "model": model,
+        "task": ROBOTICS + "tasks/pick-and-place",
+        "benchmark": ROBOTICS + "benchmarks/libero",
+        "suite": ROBOTICS + "benchmarks/libero-long",
+        "embodiment": ROBOTICS + "embodiments/franka-panda",
+        "trials_reported": False,
+        "metric": "success rate",
+        "value": 53.7,
+    }
+    target = ctx.iri_base + "results/b"
+    UpsertObjects().submit(ctx, {"class_iri": RESULT, "rows": [
+        {**row, "iri": ctx.iri_base + "results/a", "title": "First paper score", "evidence": [cite_first]},
+        {**row, "iri": target, "title": "Score with two sources", "evidence": [cite_first, cite_second]},
+        {**row, "iri": ctx.iri_base + "results/c", "title": "Another score", "evidence": [cite_second]},
+    ]})
+
+    def respond(messages, info):
+        output = next((part for part in messages[-1].parts if isinstance(part, ToolReturnPart)), None)
+        if output is None:
+            return ModelResponse(parts=[ToolCallPart("search_results", {
+                "model": "OpenVLA", "paper": "second benchmark", "limit": 1,
+            })])
+        assert output.content["more"] is True
+        assert output.content["paper"] == "2310.08864"
+        found, = output.content["rows"]
+        assert found["iri"] == target
+        assert found["evidence"] == [{"index": 1, "arxiv_id": "2310.08864", "page": 1, "value": "53.7"}]
+        claim = {"text": "OpenVLA scored 53.7%.", "object": target, "evidence": [1]}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"answerable": True, "claims": [claim]})])
+
+    run = ask.run_answer(ask.make_agent(FunctionModel(respond)), ctx, "What score did the second benchmark paper report?")
+    assert run.output.claims[0].evidence == [1]
+    assert run.usage.requests == 2
+    assert "arXiv:2310.08864" in ask.format_answer(run.output, ctx)
+    assert ask._paper_source(ctx, "arXiv:2310.08864") == (second.arxiv_id, second.sha256)
+    assert ask._paper_source(ctx, "A missing paper") is None
+    with pytest.raises(ToolInputError, match="matches multiple"):
+        ask._paper_source(ctx, "benchmark paper")
+
+
+def test_ask_search_results_resolves_robot_and_task_aliases_and_narrower_terms(ctx, paper):
+    shutil.copytree(
+        STARTER / "kdb" / "ontology" / "robotics",
+        ctx.root / "ontology" / "robotics",
+        dirs_exist_ok=True,
+    )
+    source = ingest.register(ctx, paper)
+    ingest.write_paper_row(ctx, source, "A benchmark paper")
+    model = ctx.iri_base + "models/openvla"
+    UpsertObjects().submit(ctx, {"class_iri": MODEL, "rows": [{"iri": model, "title": "OpenVLA"}]})
+    bbox, = KdbTools(ctx.root).find_value(source.arxiv_id, 1, "53.7").boxes
+    evidence = [{"sha256": source.sha256, "page": 1, "bbox": bbox, "value": "53.7"}]
+    row = {
+        "model": model,
+        "benchmark": ROBOTICS + "benchmarks/libero",
+        "suite": ROBOTICS + "benchmarks/libero-long",
+        "trials_reported": False,
+        "metric": "success rate",
+        "value": 53.7,
+        "evidence": evidence,
+    }
+    findings = [
+        ("widowx-pushing", "widowx-250", "pushing"),
+        ("google-stacking", "google-robot", "stacking"),
+        ("widowx-stacking", "widowx-250", "stacking"),
+    ]
+    UpsertObjects().submit(ctx, {"class_iri": RESULT, "rows": [
+        {**row, "iri": ctx.iri_base + "results/" + key, "title": key,
+         "embodiment": ROBOTICS + "embodiments/" + robot, "task": ROBOTICS + "tasks/" + task}
+        for key, robot, task in findings
+    ]})
+
+    def respond(messages, info):
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if not returned:
+            return ModelResponse(parts=[
+                ToolCallPart("search_results", {"task": "block stacking", "robot": "WidowX"}),
+                ToolCallPart("search_results", {"task": "robot manipulation", "robot": "WidowX"}),
+                ToolCallPart("search_results", {"robot": "RT-1 robot"}),
+            ])
+        assert len(returned) == 3
+        rows = [part.content["rows"] for part in returned]
+        assert [[r["title"] for r in found] for found in rows] == [
+            ["widowx-stacking"], ["widowx-pushing", "widowx-stacking"], ["google-stacking"],
+        ]
+        result = rows[0][0]
+        assert result["evidence"] == [{"index": 0, "arxiv_id": "2406.09246", "page": 1, "value": "53.7"}]
+        claim = {"text": "The WidowX stacking score is 53.7%.", "object": result["iri"], "evidence": [0]}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"answerable": True, "claims": [claim]})])
+
+    run = ask.run_answer(ask.make_agent(FunctionModel(respond)), ctx, "How did OpenVLA stack blocks on WidowX?")
+    assert run.output.answerable
+    assert run.usage.requests == 2
+
+
+def test_ask_retries_scores_with_missing_or_wrong_support(ctx, monkeypatch):
+    iri = ctx.iri_base + "results/rt-1-x"
+    row = {
+        "iri": iri, "type": RESULT, "value": 73.0, "metric": "Success rate",
+        "embodiment": ROBOTICS + "embodiments/widowx-250",
+        "evidence": [{"value": "73"}, {"quote": "The evaluation used a WidowX 250."}],
+    }
+    monkeypatch.setattr(KdbTools, "get_object", lambda self, key: row if key == iri else None)
+    examples = [
+        ("RT-1-X scored 73% and 29.4%.", [0]),
+        ("RT-1-X scored 73%.", [1]),
+        ("RT-1-X achieved a success rate of 73.", [0]),
+        ("RT-1-X scored 73% on WidowX 250 on six skills in Table 2 of arXiv:2310.08864.", [0]),
+    ]
+    outputs = [{"answerable": True, "claims": [{"text": text, "object": iri, "evidence": entries}]}
+               for text, entries in examples]
+    model, retries = scripted(*outputs)
+    run = ask.run_answer(ask.make_agent(model, retries=3), ctx, "What did the six-skills evaluation report?")
+    assert run.output.claims[0].text == examples[-1][0]
+    assert run.usage.requests == 4
+    multiple, wrong_citation, missing_unit = dict.fromkeys(retries)
+    assert "separate claims" in multiple
+    assert "Select the evidence entry" in wrong_citation
+    assert "73%, with its percent unit" in missing_unit
 
 
 def test_ask_serializes_batched_lake_reads(ctx, monkeypatch):
