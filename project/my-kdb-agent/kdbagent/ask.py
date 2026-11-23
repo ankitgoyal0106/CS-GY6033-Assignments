@@ -13,6 +13,7 @@ import functools
 import hashlib
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from typing import Annotated
 
@@ -24,7 +25,7 @@ from kdb_tools.report import Report
 from kdb_tools.tools import KdbTools, ToolInputError
 from kdb_tools.validate import normalize_name
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent, AgentRunResult, ModelRetry, RunContext
 
 from .ingest import known_entity_labels, resolve_ontology_iri, result_term_folders
 from .request_guard import request_size_guard
@@ -195,31 +196,49 @@ def make_agent(model, settings: dict | None = None, retries: int = 2) -> Agent[K
     return agent
 
 
-def answer(agent: Agent[KdbTools, Answer], ctx: Context, question: str, *, context: int = 32768) -> Answer:
+def run_answer(
+    agent: Agent[KdbTools, Answer], ctx: Context, question: str, *, context: int = 32768,
+) -> AgentRunResult[Answer]:
     return agent.run_sync(
         question,
         deps=KdbTools(ctx.root, ctx=ctx),
         capabilities=[request_size_guard(context, compact_lookups=("query_objects", "search_results"))],
-    ).output
+    )
 
 
+def answer(agent: Agent[KdbTools, Answer], ctx: Context, question: str, *, context: int = 32768) -> Answer:
+    return run_answer(agent, ctx, question, context=context).output
 
-def format_answer(answer: Answer, ctx: Context) -> str:
-    """Render each claim with the sources its validated evidence indexes select."""
+
+def render_answer(answer: Answer, ctx: Context) -> tuple[str, list[dict]]:
+    """Render the answer and capture the exact evidence locations it cited."""
     if not answer.answerable or not answer.claims:
-        return answer.note or "The lake has no evidence to answer this question."
+        return answer.note or "The lake has no evidence to answer this question.", []
 
     tools = KdbTools(ctx.root, ctx=ctx)
     sections = []
+    citations = []
     for claim in answer.claims:
         lines = [claim.text]
         for index, entry in cited_entries(tools, claim):
-            if entry is not None:
-                lines.append(format_citation(ctx, entry))
-            else:
+            if entry is None:
                 lines.append(f"  Evidence entry {index} is unavailable for {claim.object}.")
+                continue
+            source, arxiv_id = _citation_source(ctx, entry["sha256"])
+            lines.append(_format_citation(source, entry))
+            citations.append({
+                "row_iri": claim.object,
+                "evidence_index": index,
+                "arxiv_id": arxiv_id,
+                "source": source,
+                "evidence": entry,
+            })
         sections.append("\n".join(lines))
-    return "\n\n".join(sections)
+    return "\n\n".join(sections), citations
+
+
+def format_answer(answer: Answer, ctx: Context) -> str:
+    return render_answer(answer, ctx)[0]
 
 
 def cited_entries(tools: KdbTools, claim: Claim):
@@ -272,20 +291,27 @@ def save_answer(answer: Answer, ctx: Context, question: str) -> str | None:
     return iri
 
 
-def format_citation(ctx: Context, entry: dict) -> str:
-    sha256 = entry["sha256"]
+def _citation_source(ctx: Context, sha256: str) -> tuple[str, str | None]:
     paper = ctx.lake.con.execute(
         "SELECT title, arxiv_id FROM papers WHERE media = ? ORDER BY iri LIMIT 1",
         [sha256],
     ).fetchone()
     if paper is not None:
         title, arxiv_id = paper
-        source = f"{title} (arXiv:{arxiv_id})" if arxiv_id else title
-    else:
-        media = lookup(ctx.lake, sha256) or {}
-        source = media.get("name") or sha256
+        return (f"{title} (arXiv:{arxiv_id})" if arxiv_id else title), arxiv_id
+    media = lookup(ctx.lake, sha256) or {}
+    name = media.get("name") or sha256
+    arxiv_id = Path(name).stem
+    return name, arxiv_id if re.fullmatch(r"[0-9]{4}\.[0-9]{5}", arxiv_id) else None
 
+
+def _format_citation(source: str, entry: dict) -> str:
     citation = f"  {source}, PDF page {entry['page']}"
     if "quote" in entry:
         return f'{citation}\n    "{entry["quote"]}"'
     return f"{citation}\n    Printed value: {entry['value']}"
+
+
+def format_citation(ctx: Context, entry: dict) -> str:
+    source, _ = _citation_source(ctx, entry["sha256"])
+    return _format_citation(source, entry)

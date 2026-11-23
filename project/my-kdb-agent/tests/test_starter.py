@@ -7,6 +7,8 @@ ingest with a write_rows of the student's kind, the checks, export and restore.
 
 import dataclasses
 import shutil
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -27,7 +29,7 @@ from kdb_tools.lake import COMPOSE, Lake, load_config, store_for
 from kdb_tools.report import Report
 from kdb_tools.seed import seed_action
 from kdb_tools.tools import KdbTools
-from kdbagent import ask, cli, disputes, ingest
+from kdbagent import ask, cli, disputes, history, ingest
 from kdbagent import lake as KL
 
 
@@ -805,10 +807,14 @@ def test_ask_cli_displays_sources_for_the_selected_evidence(initialized, paper, 
                 ],
             }],
         })
+        snapshot = ctx.lake.snapshot()
     finally:
         ctx.lake.close()
 
     capsys.readouterr()
+    commit = "a" * 40
+    monkeypatch.setattr(history, "bundle_commit", lambda root: commit)
+    configured_model = config.load(initialized / "kdb.toml").model
     claims = [
         {"text": "OpenVLA was trained on 970k robot episodes.", "object": iri, "evidence": [0]},
         {"text": "OpenVLA recorded 53.7.", "object": iri, "evidence": [1]},
@@ -852,7 +858,29 @@ def test_ask_cli_displays_sources_for_the_selected_evidence(initialized, paper, 
             < history_text.index("What did OpenVLA report?"))
     assert history_text.count("A benchmark paper (arXiv:2406.09246), PDF page 1") == 6
     assert history_text.count("Printed value: 53.7") == 3
-    assert (initialized / "kdb-history.sqlite3").is_file()
+    assert f"kDB commit: {commit} | Lake snapshot: {snapshot}" in history_text
+
+    assert kdb(initialized, "history", "--paper", "2406.09246") == 0
+    assert capsys.readouterr().out == history_text
+    assert kdb(initialized, "history", "--paper", "2310.08864") == 0
+    assert capsys.readouterr().out == "No questions in history cite arXiv:2310.08864.\n"
+
+    with closing(sqlite3.connect(initialized / "kdb-history.sqlite3")) as db:
+        model, input_tokens, output_tokens, kdb_commit, lake_snapshot, citations, conversation = db.execute(
+            "SELECT model, input_tokens, output_tokens, kdb_commit, lake_snapshot, citations, conversation "
+            "FROM question_runs WHERE question_id = 1"
+        ).fetchone()
+    assert (model, kdb_commit, lake_snapshot) == (configured_model, commit, snapshot)
+    assert input_tokens > 0 and output_tokens > 0
+    refs = json.loads(citations)
+    assert [(ref["row_iri"], ref["evidence_index"], ref["arxiv_id"]) for ref in refs] == [
+        (iri, 0, "2406.09246"), (iri, 1, "2406.09246"),
+    ]
+    assert refs[0]["evidence"]["quote"] == QUOTE
+    assert refs[1]["evidence"]["value"] == "53.7"
+    messages = json.loads(conversation)
+    assert {message["kind"] for message in messages} == {"request", "response"}
+    assert "What did OpenVLA report?" in conversation
 
 
 def test_ask_save_writes_a_grounded_analysis(initialized, paper, monkeypatch, capsys):
@@ -899,6 +927,7 @@ def test_ask_save_writes_a_grounded_analysis(initialized, paper, monkeypatch, ca
         RegisterMedia().submit(ctx, {
             "path": f"annotated/{paper.name}", "origin": "test evidence", "annotates": source.sha256,
         })
+        snapshot_before_save = ctx.lake.snapshot()
     finally:
         ctx.lake.close()
 
@@ -933,6 +962,43 @@ def test_ask_save_writes_a_grounded_analysis(initialized, paper, monkeypatch, ca
     assert history_text.count(question) == 2
     assert history_text.count(f"Saved analysis: {iri}") == 2
     assert "The lake has no matching evaluation." in history_text
+    with closing(sqlite3.connect(initialized / "kdb-history.sqlite3")) as db:
+        assert db.execute("SELECT lake_snapshot FROM question_runs WHERE question_id = 1").fetchone() == (
+            snapshot_before_save,
+        )
+
+
+def test_legacy_history_can_filter_and_keep_entries_after_new_record(tmp_path):
+    root = tmp_path / "kdb"
+    path = tmp_path / "kdb-history.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""
+            CREATE TABLE questions (
+                id INTEGER PRIMARY KEY,
+                asked_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00Z',
+                question TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                analysis_iri TEXT
+            )
+        """)
+        db.executemany("INSERT INTO questions (question, answer) VALUES (?, ?)", [
+            ("An older question", "An answer.\n  A paper (arXiv:2406.09246), PDF page 1"),
+            ("Filename citation", "An answer.\n  2406.09246.pdf, PDF page 2"),
+            ("Mentioned 2406.09246?", "The lake has no evidence."),
+        ])
+    original = path.read_bytes()
+    filtered = history.format_history(root, "2406.09246")
+    assert "An older question" in filtered
+    assert "Filename citation" in filtered
+    assert "Mentioned" not in filtered
+    assert path.read_bytes() == original
+
+    run = history.RunMetadata("scripted", 10, 3, None, 12, [{"arxiv_id": "2310.08864"}], "[]")
+    history.record(root, "A new question", "A new answer.", None, run)
+    assert "An older question" in history.format_history(root, "2406.09246")
+    assert "A new question" in history.format_history(root, "2310.08864")
+    assert "Lake snapshot: 12" in history.format_history(root)
+    assert "Mentioned 2406.09246" in history.format_history(root)
 
 
 def test_empty_history_does_not_create_database(initialized, capsys):
@@ -955,7 +1021,7 @@ def test_a_model_run_that_fails_is_a_clear_message(initialized, monkeypatch, cap
     def fails(*args, **kwargs):
         raise UnexpectedModelBehavior("Exceeded maximum retries (1) for output validation")
 
-    monkeypatch.setattr(ask, "answer", fails)
+    monkeypatch.setattr(config, "model_from", lambda cfg: FunctionModel(fails))
     assert kdb(initialized, "ask", "What is OpenVLA?") == 1
     assert capsys.readouterr().err == (
         "kdb ask: the model run failed: Exceeded maximum retries (1) for output validation\n"

@@ -110,7 +110,9 @@ you ask for more. Add tools that search: by condition term, by benchmark, or wit
 tables.
 
 `kdb history` lists completed questions, answers and citations from `kdb-history.sqlite3`,
-next to the `kdb` directory. Answers filed with `ask --save` include their Analysis IRI.
+next to the `kdb` directory. Use `kdb history --paper <arxiv-id>` to filter by cited paper.
+New entries store the selected evidence, model, input and output token counts, kDB commit,
+lake snapshot, and conversation. Answers filed with `ask --save` include their Analysis IRI.
 
 ## Replaying reviewed results
 

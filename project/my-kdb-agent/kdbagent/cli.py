@@ -40,7 +40,8 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--save", action="store_true", help="file the answer back into the lake as an Analysis row")
     e = sub.add_parser("export", help="write the lake into a folder to submit, such as your shared Drive folder")
     e.add_argument("out", type=Path)
-    sub.add_parser("history", help="list earlier questions, answers and citations")
+    h = sub.add_parser("history", help="list earlier questions, answers and citations")
+    h.add_argument("--paper", metavar="ARXIV_ID", help="show only answers whose citations include this paper")
     args = p.parse_args(argv)
     toml = args.config or KL.find_config()
     root = args.kdb or toml.absolute().parent / "kdb"
@@ -55,17 +56,21 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "ingest":
             return _ingest(toml, root, args)
         elif args.cmd == "history":
-            print(history.format_history(root))
+            print(history.format_history(root, args.paper))
         else:
             cfg = config.load(toml)
             guard.check(args.question, cfg.context)
             ctx = KL.open_context(toml, root, model=cfg.model)
             try:
                 agent = ask.make_agent(config.model_from(cfg), config.settings_from(cfg))
-                out = ask.answer(agent, ctx, args.question, context=cfg.context)
-                answer_text = ask.format_answer(out, ctx)
+                kdb_commit = history.bundle_commit(root)
+                with ctx.lake.transaction():
+                    snapshot = ctx.lake.snapshot()
+                    run = ask.run_answer(agent, ctx, args.question, context=cfg.context)
+                    out = run.output
+                    answer_text, citations = ask.render_answer(out, ctx)
+                    preview = citation_view.create(out, ctx) if args.show else None
                 saved = ask.save_answer(out, ctx, args.question) if args.save else None
-                preview = citation_view.create(out, ctx) if args.show else None
             finally:
                 ctx.lake.close()
             print(out.model_dump_json(indent=1) if args.json else answer_text)
@@ -73,7 +78,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Saved analysis: {saved}" if saved else "Saving requires an answer with cited evidence.",
                       file=sys.stderr)
             try:
-                history.record(root, args.question, answer_text, saved)
+                history.record(root, args.question, answer_text, saved, history.RunMetadata(
+                    model=cfg.model,
+                    input_tokens=run.usage.input_tokens,
+                    output_tokens=run.usage.output_tokens,
+                    kdb_commit=kdb_commit,
+                    lake_snapshot=snapshot,
+                    citations=citations,
+                    conversation=run.all_messages_json().decode("utf-8"),
+                ))
             except sqlite3.Error as e:
                 print(f"kdb ask: could not record history: {e}", file=sys.stderr)
             if preview is not None:
