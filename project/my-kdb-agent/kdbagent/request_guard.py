@@ -1,11 +1,53 @@
-"""Check the context budget before each model request."""
+"""Check the context budget and detect possible truncation on each model request."""
 
 from dataclasses import replace
 
 from kdb_tools import guard
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
+from pydantic_ai.messages import (
+    InstructionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    SystemPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import ModelRequestContext
+
+
+MIN_TOKEN_SHORTFALL = 4096
+MAX_REPORTED_SHARE = 0.60
+
+
+class SuspectedPromptTruncation(guard.PromptTooLong):
+    """The server reported far fewer tokens than the outgoing prompt text suggests."""
+
+
+def _prompt_text_tokens(messages: list[ModelMessage], instructions: list[InstructionPart] | None) -> int:
+    """Estimate the outgoing text without tool schemas or provider-specific framing."""
+    text = [part.content for part in instructions or []]
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, (SystemPromptPart, TextPart)):
+                text.append(part.content)
+            elif isinstance(part, UserPromptPart):
+                if isinstance(part.content, str):
+                    text.append(part.content)
+                else:
+                    text.extend(item for item in part.content if isinstance(item, str))
+            elif isinstance(part, ToolReturnPart):
+                text.append(part.model_response_str())
+            elif isinstance(part, ToolCallPart):
+                text.append(part.args_as_json_str())
+            elif isinstance(part, RetryPromptPart):
+                text.append(part.model_response())
+
+    # PDF layout and padded tool text can contain long whitespace runs that tokenize cheaply.
+    return guard.estimate(" ".join(" ".join(part.split()) for part in text))
 
 
 def _compact_lookup_message(message: ModelMessage, tool_names: tuple[str, ...]) -> ModelMessage:
@@ -51,5 +93,24 @@ def request_size_guard(context: int, *, compact_lookups: tuple[str, ...] = ()) -
             request = replace(request, messages=earlier + request.messages[-1:])
             _check(request, context)
         return request
+
+    @hooks.on.after_model_request
+    async def check_reported_size(
+        _ctx, *, request_context: ModelRequestContext, response: ModelResponse,
+    ) -> ModelResponse:
+        # Scripted models may generate local usage estimates with no provider.
+        # Some providers omit usage. Pydantic AI includes cached input in a reported total.
+        reported = response.usage.input_tokens
+        if response.provider_name is None or reported <= 0:
+            return response
+        estimated = _prompt_text_tokens(
+            request_context.messages, request_context.model_request_parameters.instruction_parts,
+        )
+        if estimated - reported >= MIN_TOKEN_SHORTFALL and reported < MAX_REPORTED_SHARE * estimated:
+            raise SuspectedPromptTruncation(
+                f"The model server reported {reported:,} input tokens for about {estimated:,} tokens of prompt text. "
+                "The prompt may have been truncated. Check the server's context window or shorten the prompt."
+            )
+        return response
 
     return hooks

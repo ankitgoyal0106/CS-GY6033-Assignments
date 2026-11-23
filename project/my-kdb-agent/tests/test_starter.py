@@ -17,6 +17,7 @@ from fpdf import FPDF
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
 
 from kdb_tools import config, guard
 from kdb_tools import ground as G
@@ -31,6 +32,7 @@ from kdb_tools.seed import seed_action
 from kdb_tools.tools import KdbTools, ToolInputError
 from kdbagent import ask, cli, disputes, history, ingest
 from kdbagent import lake as KL
+from kdbagent.request_guard import SuspectedPromptTruncation
 
 
 STARTER = Path(__file__).resolve().parents[1]
@@ -809,6 +811,49 @@ def test_ask_serializes_batched_lake_reads(ctx, monkeypatch):
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"answerable": False})])
 
     assert not ask.answer(ask.make_agent(FunctionModel(respond)), ctx, "Are there any test rows?").answerable
+
+
+@pytest.mark.parametrize(
+    ("input_tokens", "should_abort"),
+    [(6500, False), (4300, False), (900, True), (0, False)],
+    ids=["normal", "estimator-variance", "truncated", "usage-omitted"],
+)
+def test_ask_checks_reported_prompt_usage(ctx, input_tokens, should_abort):
+    prompt = "Please consider this sample of ordinary text. " * 500
+
+    def respond(messages, info):
+        if not any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(
+                parts=[ToolCallPart("list_classes", {})],
+                provider_name="openai",
+                usage=RequestUsage(input_tokens=6500, output_tokens=8),
+            )
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {"answerable": False})],
+            provider_name="openai",
+            usage=RequestUsage(input_tokens=input_tokens, output_tokens=8),
+        )
+
+    agent = ask.make_agent(FunctionModel(respond))
+    if should_abort:
+        with pytest.raises(SuspectedPromptTruncation, match=r"reported 900 input tokens"):
+            ask.answer(agent, ctx, prompt)
+    else:
+        assert ask.answer(agent, ctx, prompt).answerable is False
+
+
+def test_ingest_aborts_when_server_reports_truncated_prompt(paper):
+    prompt = "A paragraph of extracted robotics evidence. " * 500
+
+    def respond(messages, info):
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {})],
+            provider_name="openai",
+            usage=RequestUsage(input_tokens=900, output_tokens=8),
+        )
+
+    with pytest.raises(SuspectedPromptTruncation, match="prompt may have been truncated"):
+        ingest.extract(ingest.make_agent(FunctionModel(respond)), paper, [1], prompt)
 
 
 def test_ask_rejects_oversized_tool_response_before_next_request(initialized, monkeypatch, capsys):
