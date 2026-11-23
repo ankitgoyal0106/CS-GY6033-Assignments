@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     a = sub.add_parser("ask", help="answer a question from the lake")
     a.add_argument("question")
     a.add_argument("--json", action="store_true", help="print the raw answer and evidence indexes")
-    a.add_argument("--show", action="store_true", help="show each cited region with its highlight")
+    a.add_argument("--show", action="store_true", help="write highlighted PNGs and open a citation preview")
     a.add_argument("--save", action="store_true", help="file the answer back into the lake as an Analysis row")
     e = sub.add_parser("export", help="write the lake into a folder to submit, such as your shared Drive folder")
     e.add_argument("out", type=Path)
@@ -90,8 +90,10 @@ def main(argv: list[str] | None = None) -> int:
             except sqlite3.Error as e:
                 print(f"kdb ask: could not record history: {e}", file=sys.stderr)
             if preview is not None:
-                print(f"Highlighted evidence: {preview}", file=sys.stderr)
-                citation_view.open_preview(preview)
+                print(f"Highlighted evidence: {preview.html}", file=sys.stderr)
+                for png in preview.images:
+                    print(f"Highlighted PNG: {png}", file=sys.stderr)
+                citation_view.open_preview(preview.html)
     except NotImplementedError as e:
         print(f"kdb {name}: not written yet: {e}", file=sys.stderr)
         return 2

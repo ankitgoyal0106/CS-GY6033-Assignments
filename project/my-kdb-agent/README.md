@@ -127,6 +127,15 @@ The command reads the score cells from the PDFs and verifies their locations, th
 ingest writer to save missing results. Omit `--apply` to preview additions with the terms already
 seeded. Keep the reviewed inputs with the project when rebuilding the library from PDFs.
 
+For reviewed trial-count citations, preview changes to existing rows with:
+
+```sh
+uv run --no-sync python -m kdbagent.reviewed_trials reviewed_results/openvla-oft-trials.json
+```
+
+Add `--apply` to highlight and attach the quotes, then validate and ground the updated rows.
+Each manifest entry identifies the exact score cells that its quote supports.
+
 ## Submitting
 
 `kdb export <folder>` writes your lake into a folder: the catalog file, the data files, every media

@@ -30,7 +30,7 @@ from kdb_tools.lake import COMPOSE, Lake, load_config, store_for
 from kdb_tools.report import Report
 from kdb_tools.seed import seed_action
 from kdb_tools.tools import KdbTools, ToolInputError
-from kdbagent import ask, cli, disputes, history, ingest
+from kdbagent import ask, cli, disputes, history, ingest, reviewed_trials
 from kdbagent import lake as KL
 from kdbagent.request_guard import SuspectedPromptTruncation
 
@@ -962,6 +962,7 @@ def test_the_ask_agent_sends_back_evidence_that_is_not_on_the_row(ctx, paper):
 
 
 def test_ask_cli_displays_sources_for_the_selected_evidence(initialized, paper, monkeypatch, capsys):
+    from base64 import b64encode
     import json
     from urllib.parse import unquote, urlsplit
 
@@ -1023,6 +1024,13 @@ def test_ask_cli_displays_sources_for_the_selected_evidence(initialized, paper, 
     html = view.read_text()
     assert str(view) in logged.err
     assert html.count("data:image/png;base64,") == 2
+    pngs = sorted(view.parent.glob("evidence-*.png"))
+    assert [path.name for path in pngs] == ["evidence-01.png", "evidence-02.png"]
+    for path in pngs:
+        data = path.read_bytes()
+        assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        assert f"Highlighted PNG: {path}" in logged.err
+        assert b64encode(data).decode("ascii") in html
     assert "Region unavailable" not in html
     assert "A benchmark paper (arXiv:2406.09246), PDF page 1" in html
     assert "Printed value: 53.7" in html
@@ -2704,6 +2712,7 @@ def test_ingest_highlights_the_selected_openvla_oft_cell(ctx, caplog):
     agent = ingest.make_agent(model, root=ctx.root)
     facts = ingest.extract(agent, pdf, [6], 'Extract the wrist-camera and proprioception result.')
     paper = ingest.register(ctx, pdf)
+    ingest.write_paper_row(ctx, paper, "Fine-Tuning Vision-Language-Action Models: Optimizing Speed and Success", "v2")
     paths = ingest.write_rows(ctx, paper, facts.results)
     variant_iri = ctx.iri_base + "models/openvla-fine-tuned-pd-ac"
     assert f"models/{variant_iri}" in paths
@@ -2723,3 +2732,18 @@ def test_ingest_highlights_the_selected_openvla_oft_cell(ctx, caplog):
         "SELECT count(*) FROM results r LEFT JOIN models m ON r.model = m.iri WHERE m.iri IS NULL"
     ).fetchone() == (0,)
     assert not G.ground(ctx.root, pages=paths, lake=ctx.lake, store=ctx.store).errors
+
+    source = STARTER / "reviewed_results" / "openvla-oft-trials.json"
+    snapshot = ctx.lake.snapshot()
+    assert reviewed_trials.replay(ctx, source) == []
+    assert ctx.lake.snapshot() == snapshot
+    assert reviewed_trials.replay(ctx, source, apply=True) == [path]
+    updated = tools.get_object(path.split("/", 1)[1])
+    assert updated["evidence"][0] == row["evidence"][0]
+    assert updated["evidence"][1]["page"] == 6
+    assert "500 trials for each task suite" in updated["evidence"][1]["quote"]
+    assert updated["trials"] == 500
+    assert len(tools.get_object(variant_path.split("/", 1)[1])["evidence"]) == 1
+    snapshot = ctx.lake.snapshot()
+    assert reviewed_trials.replay(ctx, source, apply=True) == []
+    assert ctx.lake.snapshot() == snapshot

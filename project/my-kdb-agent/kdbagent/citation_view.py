@@ -1,9 +1,10 @@
-"""Open a local view of the highlighted PDF regions cited by an answer."""
+"""Write highlighted PDF regions as PNGs and a local HTML preview."""
 
 from __future__ import annotations
 
 from base64 import b64encode
 from contextlib import ExitStack
+from dataclasses import dataclass
 from html import escape
 from io import BytesIO
 from pathlib import Path
@@ -20,7 +21,13 @@ from pdfplumber.page import Page
 from .ask import Answer, cited_entries, format_citation
 
 
-def _region_png(page: Page, entry: dict) -> str:
+@dataclass(frozen=True)
+class CitationPreview:
+    html: Path
+    images: tuple[Path, ...]
+
+
+def _region_png(page: Page, entry: dict) -> bytes:
     x0, y0, x1, y1 = entry["bbox"]
     x_min, y_min, x_max, y_max = page.bbox
     top, bottom = page.height - y1, page.height - y0
@@ -39,8 +46,8 @@ def _region_png(page: Page, entry: dict) -> str:
         )
 
     buffer = BytesIO()
-    image.save(buffer, quantize=False)
-    return b64encode(buffer.getvalue()).decode("ascii")
+    image.save(buffer, format="PNG", quantize=False)
+    return buffer.getvalue()
 
 
 def _pdf(ctx: Context, sha256: str, stack: ExitStack) -> pdfplumber.PDF:
@@ -55,13 +62,15 @@ def _pdf(ctx: Context, sha256: str, stack: ExitStack) -> pdfplumber.PDF:
     return stack.enter_context(pdfplumber.open(BytesIO(data)))
 
 
-def create(answer: Answer, ctx: Context) -> Path | None:
-    """Write a self-contained local HTML view for the answer's citations."""
+def create(answer: Answer, ctx: Context) -> CitationPreview | None:
+    """Write the highlighted regions and a self-contained view of the citations."""
     if not answer.answerable or not answer.claims:
         return None
 
     tools = KdbTools(ctx.root, ctx=ctx)
     sections = []
+    images = []
+    folder = Path(mkdtemp(prefix="kdb-ask-show-"))
     with ExitStack() as stack:
         pdfs = {}
         for claim in answer.claims:
@@ -84,11 +93,15 @@ def create(answer: Answer, ctx: Context) -> Path | None:
                 except (KeyError, TypeError, ValueError, OSError) as exc:
                     region = f"<p>Region unavailable. {escape(str(exc))}</p>"
                 else:
-                    region = f'<img src="data:image/png;base64,{png}" alt="Highlighted PDF region">'
+                    image_path = folder / f"evidence-{len(images) + 1:02d}.png"
+                    image_path.write_bytes(png)
+                    images.append(image_path)
+                    encoded = b64encode(png).decode("ascii")
+                    region = f'<img src="data:image/png;base64,{encoded}" alt="Highlighted PDF region">'
                 figures.append(f"<figure>{region}<figcaption>{caption}</figcaption></figure>")
             sections.append(f"<section><p>{escape(claim.text)}</p>{''.join(figures)}</section>")
 
-    path = Path(mkdtemp(prefix="kdb-ask-show-")) / "evidence.html"
+    path = folder / "evidence.html"
     path.write_text(
         '<!doctype html><html lang="en"><meta charset="utf-8"><title>kDB cited evidence</title>'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -99,7 +112,7 @@ def create(answer: Answer, ctx: Context) -> Path | None:
         '<h1>Cited evidence</h1>' + "".join(sections) + "</html>",
         encoding="utf-8",
     )
-    return path
+    return CitationPreview(path, tuple(images))
 
 
 def open_preview(path: Path) -> None:
