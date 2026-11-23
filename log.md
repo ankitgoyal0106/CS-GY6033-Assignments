@@ -23,3 +23,6 @@
 
 ## 2026-11-21
 * **SeedOntology** (ankitgoyal): seeded the ankitgoyal-robotics ontology, 8 pages written
+
+## 2026-11-23
+* **SeedOntology** (ankitgoyal): seeded the ankitgoyal-robotics ontology, 4 pages written

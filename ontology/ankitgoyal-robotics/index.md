@@ -14,8 +14,12 @@
 * [RT-1 real-world evaluation](benchmarks/rt-1-real-world-evaluation.md) - a term
 * [RT-1 seen tasks](benchmarks/rt-1-seen-tasks.md) - a term
 * [RT-1 unseen tasks](benchmarks/rt-1-unseen-tasks.md) - a term
+* [TinyVLA bimanual tasks](benchmarks/tinyvla-bimanual-tasks.md) - a term
 * [TinyVLA real-robot evaluation](benchmarks/tinyvla-real-robot-evaluation.md) - a term
 * [TinyVLA single-arm tasks](benchmarks/tinyvla-single-arm-tasks.md) - a term
+* [Bimanual UR5](embodiments/bimanual-ur5.md) - a term
 * [Simulated Sawyer arm](embodiments/simulated-sawyer.md) - a term
 * [Box lid opening](tasks/box-lid-opening.md) - a term
+* [Bread transfer to a plate](tasks/bread-transfer-to-plate.md) - a term
 * [Mug uprighting](tasks/mug-uprighting.md) - a term
+* [Tennis ball placement in a bag](tasks/tennis-ball-placement-in-bag.md) - a term
