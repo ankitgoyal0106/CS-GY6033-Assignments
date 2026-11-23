@@ -6,10 +6,65 @@ from fpdf import FPDF
 from kdb_tools.locate import find_quote
 
 from kdbagent import ingest
+from kdbagent.reviewed_results import Manifest, _reviewed_table
 from kdbagent.result_tables import extract_result_tables
 
 
 PAPERS = Path(__file__).resolve().parents[1] / "kdb" / "papers"
+
+
+def test_reviewed_layout_selects_rt_x_headline_and_ablation_rows():
+    pdf = PAPERS / "2310.08864.pdf"
+    if not pdf.is_file():
+        pytest.skip("requires the course-pinned RT-X PDF")
+    manifest = PAPERS.parents[1] / "reviewed_results" / "tables.json"
+    reviews = Manifest.model_validate_json(manifest.read_text()).reviews
+    review, = [item for item in reviews if item.paper == "2310.08864" and item.setup.table == "Table II"]
+    with pdfplumber.open(pdf) as doc:
+        page = doc.pages[5]
+        table = _reviewed_table(page, review.setup, review.layout)
+        assert [(cell.model, cell.column, cell.value) for cell in table.cells] == [
+            ("RT-2", "Emergent Skills Evaluation", 27.3),
+            ("RT-2", "RT-2 Generalization Evaluation", 62.0),
+            ("RT-2-X", "Emergent Skills Evaluation", 75.8),
+            ("RT-2-X", "RT-2 Generalization Evaluation", 61.0),
+            ("RT-2-X (55B, without Bridge)", "Emergent Skills Evaluation", 42.8),
+            ("RT-2-X (55B, without Bridge)", "RT-2 Generalization Evaluation", 54.0),
+            ("RT-2-X (5B, history 2, web co-training)", "Emergent Skills Evaluation", 44.4),
+            ("RT-2-X (5B, history 2, web co-training)", "RT-2 Generalization Evaluation", 52.0),
+            ("RT-2-X (5B, no history, web co-training)", "Emergent Skills Evaluation", 14.5),
+            ("RT-2-X (5B, no history, web co-training)", "RT-2 Generalization Evaluation", 30.0),
+            ("RT-2-X (5B, history 2, from scratch)", "Emergent Skills Evaluation", 0.0),
+            ("RT-2-X (5B, history 2, from scratch)", "RT-2 Generalization Evaluation", 1.0),
+            ("RT-2-X (5B, history 2, web-pretrained, no web co-training)", "Emergent Skills Evaluation", 48.7),
+            ("RT-2-X (5B, history 2, web-pretrained, no web co-training)", "RT-2 Generalization Evaluation", 47.0),
+        ]
+        assert all(list(cell.bbox) in find_quote(page, cell.quote) for cell in table.cells)
+
+
+def test_reviewed_layout_keeps_rt_x_table_i_sites_and_sparse_baseline_separate():
+    pdf = PAPERS / "2310.08864.pdf"
+    if not pdf.is_file():
+        pytest.skip("requires the course-pinned RT-X PDF")
+    manifest = PAPERS.parents[1] / "reviewed_results" / "tables.json"
+    reviews = Manifest.model_validate_json(manifest.read_text()).reviews
+    review, = [item for item in reviews if item.paper == "2310.08864" and item.setup.table == "Table I"]
+    with pdfplumber.open(pdf) as doc:
+        page = doc.pages[4]
+        table = _reviewed_table(page, review.setup, review.layout)
+        sites = ("IRIS (Stanford)", "RAIL Lab (UCB)", "Google Robotic Lab")
+        expected = {
+            "Original Method": (13, 13),
+            "RT-1": (40, 30, 92),
+            "RT-1-X": (27, 27, 73),
+            "RT-2-X (55B)": (50, 30, 91),
+        }
+        assert [(cell.model, cell.column, cell.value) for cell in table.cells] == [
+            (model, site, value)
+            for model, values in expected.items()
+            for site, value in zip(sites, values)
+        ]
+        assert all(list(cell.bbox) in find_quote(page, cell.quote) for cell in table.cells)
 
 
 @pytest.mark.parametrize(

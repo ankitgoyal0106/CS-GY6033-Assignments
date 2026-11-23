@@ -3,7 +3,8 @@
     "../ontology_specs/tinyvla.yaml",
     "../ontology_specs/metaworld.yaml",
     "../ontology_specs/rt1.yaml",
-    "../ontology_specs/tinyvla-bimanual.yaml"
+    "../ontology_specs/tinyvla-bimanual.yaml",
+    "../ontology_specs/rtx.yaml"
   ],
   "reviews": [
     {
@@ -483,6 +484,183 @@
             "quote": "unzipping the bag and placing a tennis ball inside it (PlaceTennisBag)"
           }
         ]
+      }
+    },
+    {
+      "paper": "2310.08864",
+      "models": [
+        "RT-2",
+        "RT-2-X",
+        "RT-2-X (55B, without Bridge)",
+        "RT-2-X (5B, history 2, web co-training)",
+        "RT-2-X (5B, no history, web co-training)",
+        "RT-2-X (5B, history 2, from scratch)",
+        "RT-2-X (5B, history 2, web-pretrained, no web co-training)"
+      ],
+      "layout": {
+        "bbox": [
+          54,
+          52,
+          558,
+          125
+        ],
+        "rows": {
+          "(1) RT-2": "RT-2",
+          "(2) RT-2-X": "RT-2-X",
+          "(3) RT-2-X": {
+            "name": "RT-2-X (55B, without Bridge)",
+            "configuration": "55B none Robotics data except Bridge Yes Web-pretrained"
+          },
+          "(4) RT-2-X": {
+            "name": "RT-2-X (5B, history 2, web co-training)",
+            "configuration": "5B 2 Robotics data Yes Web-pretrained"
+          },
+          "(5) RT-2-X": {
+            "name": "RT-2-X (5B, no history, web co-training)",
+            "configuration": "5B none Robotics data Yes Web-pretrained"
+          },
+          "(6) RT-2-X": {
+            "name": "RT-2-X (5B, history 2, from scratch)",
+            "configuration": "5B 2 Robotics data No From scratch"
+          },
+          "(7) RT-2-X": {
+            "name": "RT-2-X (5B, history 2, web-pretrained, no web co-training)",
+            "configuration": "5B 2 Robotics data No Web-pretrained"
+          }
+        }
+      },
+      "setup": {
+        "page": 6,
+        "table": "Table II",
+        "metric": "Success rate",
+        "benchmark": "RT-X evaluation",
+        "task": "Robot manipulation",
+        "embodiment": "Google Robot",
+        "trials_reported": false,
+        "columns": [
+          {
+            "column": "Emergent Skills Evaluation",
+            "suite": "RT-X emergent skills"
+          },
+          {
+            "column": "RT-2 Generalization Evaluation",
+            "suite": "RT-X generalization"
+          }
+        ],
+        "evidence": [
+          {
+            "page": 6,
+            "quote": "TABLE II: Ablations to show the impact of design decisions on generalization"
+          },
+          {
+            "page": 6,
+            "quote": "To investigate the transfer of knowledge across robots, we conduct experiments with the Google Robot"
+          },
+          {
+            "page": 6,
+            "quote": "the ability to manipulate unseen objects in unseen environments and against unseen backgrounds"
+          }
+        ]
+      },
+      "model_evidence": {
+        "RT-2": {
+          "page": 6,
+          "quote": "(1) RT-2"
+        },
+        "RT-2-X": {
+          "page": 6,
+          "quote": "(2) RT-2-X"
+        }
+      }
+    },
+    {
+      "paper": "2310.08864",
+      "models": [
+        "Original Method",
+        "RT-1",
+        "RT-1-X",
+        "RT-2-X (55B)"
+      ],
+      "model_names": {
+        "Original Method": "LCBC",
+        "RT-2-X (55B)": "RT-2-X"
+      },
+      "layout": {
+        "bbox": [
+          54,
+          187,
+          298,
+          267
+        ],
+        "row_labels_bbox": [
+          54,
+          228,
+          115,
+          266
+        ],
+        "rows": {
+          "Original Method": "Original Method",
+          "RT-1": "RT-1",
+          "RT-1-X": "RT-1-X",
+          "RT-2-X (55B)": "RT-2-X (55B)"
+        }
+      },
+      "setup": {
+        "page": 5,
+        "table": "Table I",
+        "metric": "Success rate",
+        "benchmark": "RT-X in-distribution evaluation",
+        "task": "Robot manipulation",
+        "trials_reported": false,
+        "columns": [
+          {
+            "column": "IRIS (Stanford)",
+            "suite": "RT-X Bridge (IRIS)",
+            "embodiment": "WidowX"
+          },
+          {
+            "column": "RAIL Lab (UCB)",
+            "suite": "RT-X Bridge (RAIL)",
+            "embodiment": "WidowX"
+          },
+          {
+            "column": "Google Robotic Lab",
+            "suite": "RT-X RT-1 six skills",
+            "embodiment": "Google Robot"
+          }
+        ],
+        "evidence": [
+          {
+            "page": 5,
+            "quote": "TABLE I: Parameter count scaling experiment"
+          },
+          {
+            "page": 5,
+            "quote": "we consider Bridge [95] and RT-1 [8] for in-distribution evaluation"
+          },
+          {
+            "page": 5,
+            "quote": "respective robots: WidowX and Google Robot"
+          },
+          {
+            "page": 5,
+            "quote": "trained on the dataset in isolation"
+          }
+        ]
+      },
+      "model_evidence": {
+        "LCBC": {
+          "page": 5,
+          "quote": "LCBC [95]"
+        },
+        "RT-1": {
+          "page": 5,
+          "quote": "RT-1 baseline"
+        },
+        "RT-1-X": {
+          "page": 5,
+          "quote": "RT-1-X model"
+        }
       }
     }
   ]
