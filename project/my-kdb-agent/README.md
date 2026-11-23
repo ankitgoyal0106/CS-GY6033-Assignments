@@ -112,6 +112,19 @@ tables.
 `kdb history` lists completed questions, answers and citations from `kdb-history.sqlite3`,
 next to the `kdb` directory. Answers filed with `ask --save` include their Analysis IRI.
 
+## Replaying reviewed results
+
+After ingesting the library papers in `reviewed_results/tables.json`, run this from the project
+directory to seed missing evaluation terms and replay the reviewed table setups:
+
+```sh
+uv run --no-sync python -m kdbagent.reviewed_results reviewed_results/tables.json --apply
+```
+
+The command reads the score cells from the PDFs and verifies their locations, then uses the
+ingest writer to save missing results. Omit `--apply` to preview additions with the terms already
+seeded. Keep the reviewed inputs with the project when rebuilding the library from PDFs.
+
 ## Submitting
 
 `kdb export <folder>` writes your lake into a folder: the catalog file, the data files, every media
