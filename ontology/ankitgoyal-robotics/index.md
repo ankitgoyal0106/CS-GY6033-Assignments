@@ -14,6 +14,13 @@
 * [RT-1 real-world evaluation](benchmarks/rt-1-real-world-evaluation.md) - a term
 * [RT-1 seen tasks](benchmarks/rt-1-seen-tasks.md) - a term
 * [RT-1 unseen tasks](benchmarks/rt-1-unseen-tasks.md) - a term
+* [RT-X Bridge (IRIS)](benchmarks/rt-x-bridge-iris.md) - a term
+* [RT-X Bridge (RAIL)](benchmarks/rt-x-bridge-rail.md) - a term
+* [RT-X emergent skills](benchmarks/rt-x-emergent-skills.md) - a term
+* [RT-X evaluation](benchmarks/rt-x-evaluation.md) - a term
+* [RT-X generalization](benchmarks/rt-x-generalization.md) - a term
+* [RT-X in-distribution evaluation](benchmarks/rt-x-in-distribution.md) - a term
+* [RT-X RT-1 six skills](benchmarks/rt-x-rt1-six-skills.md) - a term
 * [TinyVLA bimanual tasks](benchmarks/tinyvla-bimanual-tasks.md) - a term
 * [TinyVLA real-robot evaluation](benchmarks/tinyvla-real-robot-evaluation.md) - a term
 * [TinyVLA single-arm tasks](benchmarks/tinyvla-single-arm-tasks.md) - a term
