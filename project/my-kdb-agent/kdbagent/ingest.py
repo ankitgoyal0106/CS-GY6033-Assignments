@@ -13,6 +13,7 @@ contested claims, and write_rows, which turns the facts into rows of the VLA tab
 from __future__ import annotations
 
 import logging
+from collections import Counter
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,6 +82,12 @@ class ModelFact(Quote):
     aliases: list[str] = Field(default_factory=list)
     description: str | None = None
     model_class: str | None = None
+
+
+class ModelAliasProfile(BaseModel):
+    name: str
+    alias: str
+    evidence: list[Quote] = Field(min_length=1)
 
 
 class DatasetFact(Quote):
@@ -480,10 +487,16 @@ def pdf_chunks(
 
 def table_results(
     chunk: PdfChunk, extracted: ChunkFacts, occupied: set[tuple[int, tuple[float, ...]]],
+    *, suite_sources: dict[tuple[int, str], set[str]] | None = None,
 ) -> list[ResultFact]:
     """Build score facts from parsed cells and source-verified table metadata."""
     facts = []
     fields = set(EvaluationConditions.model_fields)
+    source_uses = Counter(
+        source
+        for setup in extracted.table_setups
+        for source in {(quote.page, " ".join(quote.quote.split())) for quote in setup.evidence}
+    ) if suite_sources else {}
     for table in chunk.tables:
         remaining = [
             cell for cell in table.cells
@@ -530,6 +543,15 @@ def table_results(
             continue
 
         shared = setup.model_dump(include=fields, exclude_none=True)
+        if suite_sources and not (setup.benchmark or setup.suite or any(
+                column.benchmark or column.suite for column in setup.columns)):
+            available = set()
+            for quote in setup.evidence:
+                source = quote.page, " ".join(quote.quote.split())
+                if quote.page == table.page and source_uses[source] == 1:
+                    available.update(suite_sources.get(source, ()))
+            if len(available) == 1:
+                shared["suite"] = available.pop()
         if is_collective_trial_count(setup):
             shared.pop("trials", None)
             shared["trials_reported"] = False
@@ -559,6 +581,7 @@ def collect_chunk_facts(
     *,
     checkpoint_dir: Path | None = None,
     existing_cells: set[tuple[int, tuple[float, ...]]] | None = None,
+    suite_sources: dict[tuple[int, str], set[str]] | None = None,
 ) -> ChunkFacts:
     """Collect all structured facts from every PDF chunk."""
 
@@ -577,7 +600,7 @@ def collect_chunk_facts(
             logger.warning("Extraction failed for %s on PDF pages %s", pdf.name, chunk.pages)
             raise
 
-        result.results.extend(table_results(chunk, result, occupied))
+        result.results.extend(table_results(chunk, result, occupied, suite_sources=suite_sources))
 
         # Flag likely tables whose scores never reached the writer.
         result_pages = {fact.page for fact in result.results} | {table.page for table in chunk.tables}
@@ -617,6 +640,30 @@ def written_result_cells(ctx: Context, paper: Paper) -> set[tuple[int, tuple[flo
     return existing_cells
 
 
+def grounded_model_alias_facts(paper: Paper) -> list[ModelFact]:
+    """Use paper-scoped aliases only when their source quotes match the PDF."""
+    data = Path(__file__).with_name("model_aliases.json").read_text(encoding="utf-8")
+    profiles = json.loads(data).get(paper.arxiv_id, [])
+    if not profiles:
+        return []
+
+    facts = []
+    with pdfplumber.open(paper.pdf) as document:
+        for record in profiles:
+            profile = ModelAliasProfile.model_validate(record)
+            if not all(
+                1 <= source.page <= len(document.pages)
+                and find_pdf_boxes(document.pages[source.page - 1], source.quote)
+                for source in profile.evidence
+            ):
+                continue
+            facts.extend(
+                ModelFact(name=profile.name, aliases=[profile.alias], page=source.page, quote=source.quote)
+                for source in profile.evidence
+            )
+    return facts
+
+
 def ingest(
     ctx: Context, pdf: Path, agent: Agent, context: int, pages_per_chunk: int = 3, origin: str | None = None,
     *, checkpoint_dir: Path | None = None,
@@ -649,10 +696,12 @@ def ingest(
         pages_per_chunk,
         checkpoint_dir=checkpoint_dir,
         existing_cells=written_result_cells(ctx, paper),
+        suite_sources=grounded_suite_sources(ctx.root, paper.pdf),
     )
 
-    # Combine supported fact types.
+    # Resolve grounded model aliases before matching extracted model names.
     facts = [
+        *grounded_model_alias_facts(paper),
         *extracted.facts,
         *extracted.models,
         *extracted.datasets,
@@ -895,6 +944,29 @@ def suite_benchmarks(root: Path, folders: tuple[str, ...]) -> dict[str, tuple[st
             benchmarks[page.frontmatter["iri"]] = (parent.frontmatter["iri"], label)
 
     return benchmarks
+
+
+def grounded_suite_sources(root: Path, pdf: Path) -> dict[tuple[int, str], set[str]]:
+    """Index suite definitions grounded in this PDF by their source page and quote."""
+    pdf = pdf.resolve()
+    folders = result_term_folders(root)["suite"]
+    parents = suite_benchmarks(root, folders)
+    sources = {}
+    for folder in folders:
+        for path in (root / "ontology" / folder).glob("*.md"):
+            page = read_page(root, path)
+            term = page.frontmatter or {}
+            label = term.get("pref_label")
+            if term.get("iri") not in parents or not isinstance(label, str):
+                continue
+            for source in term.get("sources") or []:
+                if not isinstance(source, dict):
+                    continue
+                resource, number, quote = (source.get(key) for key in ("resource", "page", "quote"))
+                if (isinstance(resource, str) and isinstance(number, int) and isinstance(quote, str)
+                        and resolve(root, page.rel, resource) == pdf):
+                    sources.setdefault((number, " ".join(quote.split())), set()).add(label)
+    return sources
 
 
 def save_rows(
@@ -1255,10 +1327,11 @@ def locate_result_model(paper: Paper, name: str, result_evidence: dict) -> dict 
         if "value" in result_evidence:
             left, bottom, _, top = result_box
             middle = (bottom + top) / 2
+            row_matches = [
+                box for box in boxes if box[2] <= left and box[1] - 1 <= middle <= box[3] + 1
+            ]
             matches = []
-            for box in boxes:
-                if box[2] > left or not box[1] - 1 <= middle <= box[3] + 1:
-                    continue
+            for box in row_matches:
                 if left - box[2] > 0.2:
                     between = page.crop((box[2] + 0.1, page.height - top, left - 0.1, page.height - bottom))
                     text = re.sub(
@@ -1270,6 +1343,13 @@ def locate_result_model(paper: Paper, name: str, result_evidence: dict) -> dict 
                     if not re.fullmatch(r"[\d\s.,%±+–—−*†‡()/-]*", text):
                         continue
                 matches.append(box)
+            # The parser identifies the score's row even when parameter columns
+            # contain text between the verified model name and the score.
+            if not matches and len(row_matches) == 1 and any(
+                cell.model == name and list(cell.bbox) == list(result_box)
+                for table in extract_result_tables(page) for cell in table.cells
+            ):
+                matches = row_matches
         else:
             matches = [box for box in boxes if inside(box, result_box)]
 
@@ -1341,7 +1421,7 @@ def build_result_rows(
 
     folders = result_term_folders(ctx.root)
     benchmarks = suite_benchmarks(ctx.root, folders["benchmark"])
-    defaults = grounded_benchmark_conditions(ctx.root)
+    defaults = grounded_benchmark_conditions(ctx.root, paper_id=paper.arxiv_id)
 
     for fact, evidence in facts:
         issues = []
@@ -1354,8 +1434,11 @@ def build_result_rows(
                 except ValueError:
                     issues.append(f"unmapped {field} {label!r}")
 
-        parent = benchmarks.get(conditions.get("suite"))
-        if not fact.benchmark and parent is not None:
+        suite = conditions.get("suite")
+        parent = benchmarks.get(suite)
+        # Extraction can put the suite in both fields. Its declared parent
+        # is the benchmark in that case, just as when the benchmark is absent.
+        if parent is not None and (not fact.benchmark or conditions.get("benchmark") == suite):
             conditions["benchmark"], label = parent
             fact = fact.model_copy(update={"benchmark": label})
 

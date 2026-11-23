@@ -113,14 +113,18 @@ class BenchmarkProfile(BaseModel):
     benchmark: str
     suites: list[str]
     conditions: dict[str, BenchmarkCondition]
+    for_paper: str | None = None
 
 
-def grounded_benchmark_conditions(root: Path) -> dict[tuple[str, str], dict[str, str]]:
+def grounded_benchmark_conditions(root: Path, *, paper_id: str | None = None) -> dict[tuple[str, str], dict[str, str]]:
     """Verify configured defaults against local source PDFs before using them."""
     data = Path(__file__).with_name("benchmark_profiles.json").read_bytes()
     profiles = TypeAdapter(list[BenchmarkProfile]).validate_json(data)
     defaults = {}
-    for profile in profiles:
+    # Apply general defaults first, then verified overrides for the active paper.
+    for profile in sorted(profiles, key=lambda item: item.for_paper is not None):
+        if profile.for_paper is not None and profile.for_paper != paper_id:
+            continue
         verified = {}
         for field, source in profile.conditions.items():
             if field not in {"task", "embodiment"}:
@@ -131,7 +135,7 @@ def grounded_benchmark_conditions(root: Path) -> dict[tuple[str, str], dict[str,
             ):
                 verified[field] = source.value
         for suite in profile.suites:
-            defaults[profile.benchmark, suite] = verified
+            defaults.setdefault((profile.benchmark, suite), {}).update(verified)
     return defaults
 
 
@@ -147,10 +151,13 @@ _PER_RESULT_TRIALS = re.compile(
 
 
 def is_collective_trial_count(setup: TableSetup) -> bool:
-    """Recognize a total across several columns without a stated per-result count."""
+    """Recognize totals and repeat counts that do not specify trials per result."""
     if setup.trials is None:
         return False
     quotes = " ".join(" ".join(ref.quote.split()) for ref in setup.evidence)
     totals = {int(n.replace(",", "")) for n in _TOTAL_TRIALS.findall(quotes)}
     per_result = {int(n.replace(",", "")) for n in _PER_RESULT_TRIALS.findall(quotes)}
+    repeats = re.search(r"\bseeds?\b.{0,100}\biterations?\b", quotes, re.I)
+    if repeats and not re.search(r"\b(?:trials?|rollouts?|episodes?)\b", quotes, re.I):
+        return True
     return setup.trials in totals and setup.trials not in per_result

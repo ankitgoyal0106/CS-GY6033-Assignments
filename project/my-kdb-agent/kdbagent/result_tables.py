@@ -24,7 +24,11 @@ _AGGREGATE_HEADERS = {"avg", "average", "overall", "mean"}
 _SCORE_SUBHEADERS = {"sr", "success rate", "accuracy", "score"}
 _SETUP_HEADERS = {"evaluation setup", "evaluation setting", "setup", "setting", "protocol"}
 _DIRECTION = re.compile(r"\(?[↑↓]\)?")
-_CITATION = re.compile(r"\s*(?:\[\d+(?:\s*,\s*\d+)*\]|\([^()]*,\s*\d{4}[a-z]?\)|\(ours\))$", re.I)
+_CITATION = re.compile(
+    r"(?:\s*\[\d+(?:\s*,\s*\d+)*\]|\s*\([^()]*,\s*\d{4}[a-z]?\)|\s*\(ours\)"
+    r"|\s+[A-Z][\w.'’-]*\s+et\s+al\.?\s+\(\d{4}[a-z]?\))$",
+    re.I,
+)
 
 Word = dict
 

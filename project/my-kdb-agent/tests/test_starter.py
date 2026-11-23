@@ -1173,11 +1173,15 @@ def test_tinyvla_table_rows_use_preceding_setup_and_extended_terms(ctx):
 
     # An explicit benchmark and an inferred benchmark identify the same observation.
     explicit = [fact.model_copy(update={"benchmark": benchmark}) for fact in facts.results]
-    assert ingest.write_rows(ctx, paper, explicit) == [row for row in written if row.startswith("results/")]
+    expected_paths = [row for row in written if row.startswith("results/")]
+    assert ingest.write_rows(ctx, paper, explicit) == expected_paths
+    repeated_suite = [fact.model_copy(update={"benchmark": fact.suite}) for fact in facts.results]
+    assert ingest.write_rows(ctx, paper, repeated_suite) == expected_paths
     assert ctx.lake.con.execute("SELECT count(*) FROM results").fetchone() == (5,)
 
 
-def test_normal_ingest_materializes_a_table_from_shared_conditions(ctx, tmp_path):
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "source-matched"])
+def test_normal_ingest_materializes_a_table_from_shared_conditions(ctx, tmp_path, explicit):
     source = STARTER / "kdb" / "papers" / "2409.12514.pdf"
     if not source.is_file():
         pytest.skip("requires the course-pinned TinyVLA PDF")
@@ -1207,9 +1211,9 @@ def test_normal_ingest_materializes_a_table_from_shared_conditions(ctx, tmp_path
             assert "Structured TABLE II:" in prompt
             assert "shown in Table II. We evaluate each model 20 trials per" in prompt
             payload = {
-                "models": [{"name": name, "quote": name, "page": 4} for name in models],
+                "models": [{"name": name, "quote": name, "page": 4} for name in models] if explicit else [],
                 "table_setups": [{
-                    "table": "Table II", "page": 4, "suite": "TinyVLA single-arm tasks",
+                    "table": "Table II", "page": 4, "suite": "TinyVLA single-arm tasks" if explicit else None,
                     "embodiment": "Franka Panda", "trials": 20, "trials_reported": True,
                     "columns": [{"column": column, "task": task} for column, task in columns.items()],
                     "evidence": [

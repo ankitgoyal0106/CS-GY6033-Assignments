@@ -38,6 +38,16 @@ PAPERS = Path(__file__).resolve().parents[1] / "kdb" / "papers"
             },
         ),
         (
+            "2212.06817", 11, "Table 3",
+            ("All", "L1", "L2", "L3"),
+            {
+                "Gato": (30, 63, 25, 0),
+                "BC-Z": (45, 38, 50, 50),
+                "BC-Z XL": (55, 63, 75, 38),
+                "RT-1": (70, 88, 75, 50),
+            },
+        ),
+        (
             "2501.15830", 8, "Table III",
             ("LIBERO-Spatial", "LIBERO-Object", "LIBERO-Goal", "LIBERO-Long", "Average"),
             {
@@ -305,3 +315,98 @@ def test_final_scores_remain_in_their_printed_evaluation_setup():
     assert {tuple(fact.cell_bbox) for fact in results} == {cell.bbox for cell in simulation.cells}
     data.table_setups[0].section = None
     assert ingest.table_results(chunk, data, set()) == []
+
+
+def test_suite_match_requires_unambiguous_table_evidence():
+    path = PAPERS / "2409.12514.pdf"
+    if not path.exists():
+        pytest.skip("requires the course-pinned TinyVLA PDF")
+    chunk, _ = next((chunk, prompt) for chunk, prompt in ingest.pdf_chunks(path) if 4 in chunk.pages)
+    quote = "We evaluate each model 20 trials per task in single arm setting."
+    sources = {(4, quote): {"Single arm", "Different suite"}}
+    setup = ingest.TableSetup(
+        table="Table II", page=4, metric="success rate", evidence=[{"page": 4, "quote": quote}],
+    )
+    result = ingest.table_results(chunk, ingest.ChunkFacts(table_setups=[setup]), set(), suite_sources=sources)
+    assert len(result) == 30
+    assert all(fact.suite is None for fact in result)
+
+    sources[(4, quote)] = {"Single arm"}
+    other = setup.model_copy(update={"table": "Table III"})
+    result = ingest.table_results(
+        chunk, ingest.ChunkFacts(table_setups=[setup, other]), set(), suite_sources=sources,
+    )
+    assert len(result) == 39
+    assert all(fact.suite is None for fact in result)
+
+
+def test_seed_iterations_do_not_supply_a_trial_count():
+    from kdbagent.result_conditions import is_collective_trial_count
+
+    setup = ingest.TableSetup(
+        table="Table 1", page=1, trials=15, evidence=[{
+            "page": 1, "quote": "We used 3 seeds and averaged the success rate over five iterations.",
+        }],
+    )
+    assert is_collective_trial_count(setup)
+    setup.evidence[0].quote += " There were 15 trials per task."
+    assert not is_collective_trial_count(setup)
+
+
+def test_smolvla_long_horizon_task_override_is_grounded_and_paper_scoped(tmp_path):
+    from shutil import copyfile
+
+    from kdbagent.result_conditions import grounded_benchmark_conditions
+
+    folder = tmp_path / "papers"
+    folder.mkdir()
+    for paper in ("2306.03310", "2502.19645", "2506.01844"):
+        source = PAPERS / f"{paper}.pdf"
+        if not source.is_file():
+            pytest.skip("requires the course-pinned source PDFs")
+        if paper != "2506.01844":
+            copyfile(source, folder / source.name)
+    base = "https://kdb.aegean.ai/robotics/"
+    libero = base + "benchmarks/libero"
+    long = (libero, libero + "-long")
+    baseline = grounded_benchmark_conditions(tmp_path)
+    assert grounded_benchmark_conditions(tmp_path, paper_id="2506.01844")[long] == baseline[long]
+
+    copyfile(PAPERS / "2506.01844.pdf", folder / "2506.01844.pdf")
+    general = grounded_benchmark_conditions(tmp_path, paper_id="2502.19645")
+    smolvla = grounded_benchmark_conditions(tmp_path, paper_id="2506.01844")
+    assert general[long] == {
+        "task": base + "tasks/manipulation",
+        "embodiment": base + "embodiments/franka-panda",
+    }
+    assert smolvla[long] == {
+        **general[long],
+        "task": base + "tasks/long-horizon-manipulation",
+    }
+    assert all(conditions == smolvla[key] for key, conditions in general.items() if key != long)
+
+
+def test_smolvla_alias_requires_matching_paper_and_both_quotes(tmp_path):
+    from shutil import copyfile
+
+    real = PAPERS / "2506.01844.pdf"
+    if not real.is_file():
+        pytest.skip("requires the course-pinned source PDF")
+    facts = ingest.grounded_model_alias_facts(ingest.Paper(real, ""))
+    assert [(fact.page, fact.name, fact.aliases) for fact in facts] == [
+        (10, "SmolVLA", ["SmolVLA (0.45B)"]),
+        (11, "SmolVLA", ["SmolVLA (0.45B)"]),
+    ]
+
+    other = tmp_path / "other.pdf"
+    copyfile(real, other)
+    assert ingest.grounded_model_alias_facts(ingest.Paper(other, "")) == []
+
+    document = FPDF(unit="pt")
+    document.set_font("Helvetica", size=11)
+    for _ in range(11):
+        document.add_page()
+    document.text(50, 100, "SmolVLA (0.45B)")
+    missing_statement = tmp_path / real.name
+    document.output(missing_statement)
+    assert ingest.grounded_model_alias_facts(ingest.Paper(missing_statement, "")) == []
