@@ -7,6 +7,7 @@ folder next to it, so you can run it from anywhere inside your project.
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from kdb_tools.actions import Failed
 from kdb_tools.export import ExportError, export
 from pydantic_ai.exceptions import AgentRunError
 
-from . import ask, ingest
+from . import ask, citation_view, history, ingest
 from . import lake as KL
 
 
@@ -31,20 +32,21 @@ def main(argv: list[str] | None = None) -> int:
     i = sub.add_parser("ingest", help="add one paper to the lake")
     i.add_argument("pdf", type=Path)
     i.add_argument("--origin", help="where the PDF came from; default: its arXiv page")
+    i.add_argument("--checkpoint-dir", type=Path, help="save and resume completed PDF extraction chunks here")
     a = sub.add_parser("ask", help="answer a question from the lake")
     a.add_argument("question")
-    a.add_argument("--show", action="store_true", help="show each cited region with its highlight")
+    a.add_argument("--json", action="store_true", help="print the raw answer and evidence indexes")
+    a.add_argument("--show", action="store_true", help="write highlighted PNGs and open a citation preview")
     a.add_argument("--save", action="store_true", help="file the answer back into the lake as an Analysis row")
     e = sub.add_parser("export", help="write the lake into a folder to submit, such as your shared Drive folder")
     e.add_argument("out", type=Path)
-    sub.add_parser("history", help="list earlier questions, answers and citations")
+    h = sub.add_parser("history", help="list earlier questions, answers and citations")
+    h.add_argument("--paper", metavar="ARXIV_ID", help="show only answers whose citations include this paper")
     args = p.parse_args(argv)
     toml = args.config or KL.find_config()
     root = args.kdb or toml.absolute().parent / "kdb"
     name = "lake init" if args.cmd == "lake" else args.cmd
     try:
-        if args.cmd == "history" or (args.cmd == "ask" and (args.show or args.save)):
-            raise NotImplementedError("the SQLite history, --show and --save")
         if args.cmd == "lake":
             for line in KL.init(toml, root, args.team):
                 print(line)
@@ -53,15 +55,45 @@ def main(argv: list[str] | None = None) -> int:
             print(f"exported to {export(KL.lake_config(toml), root, args.out)}")
         elif args.cmd == "ingest":
             return _ingest(toml, root, args)
+        elif args.cmd == "history":
+            print(history.format_history(root, args.paper))
         else:
             cfg = config.load(toml)
             guard.check(args.question, cfg.context)
             ctx = KL.open_context(toml, root, model=cfg.model)
             try:
-                out = ask.answer(ask.make_agent(config.model_from(cfg), config.settings_from(cfg)), ctx, args.question)
+                agent = ask.make_agent(config.model_from(cfg), config.settings_from(cfg))
+                kdb_commit = history.bundle_commit(root)
+                with ctx.lake.transaction():
+                    snapshot = ctx.lake.snapshot()
+                    run = ask.run_answer(agent, ctx, args.question, context=cfg.context)
+                    out = run.output
+                    answer_text, citations = ask.render_answer(out, ctx)
+                    preview = citation_view.create(out, ctx) if args.show else None
+                saved = ask.save_answer(out, ctx, args.question) if args.save else None
             finally:
                 ctx.lake.close()
-            print(out.model_dump_json(indent=1))  # yours: print each claim with its paper, page and quote
+            print(out.model_dump_json(indent=1) if args.json else answer_text)
+            if args.save:
+                print(f"Saved analysis: {saved}" if saved else "Saving requires an answer with cited evidence.",
+                      file=sys.stderr)
+            try:
+                history.record(root, args.question, answer_text, saved, history.RunMetadata(
+                    model=cfg.model,
+                    input_tokens=run.usage.input_tokens,
+                    output_tokens=run.usage.output_tokens,
+                    kdb_commit=kdb_commit,
+                    lake_snapshot=snapshot,
+                    citations=citations,
+                    conversation=run.all_messages_json().decode("utf-8"),
+                ))
+            except sqlite3.Error as e:
+                print(f"kdb ask: could not record history: {e}", file=sys.stderr)
+            if preview is not None:
+                print(f"Highlighted evidence: {preview.html}", file=sys.stderr)
+                for png in preview.images:
+                    print(f"Highlighted PNG: {png}", file=sys.stderr)
+                citation_view.open_preview(preview.html)
     except NotImplementedError as e:
         print(f"kdb {name}: not written yet: {e}", file=sys.stderr)
         return 2
@@ -73,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     except AgentRunError as e:  # the model gave up, ran out of retries or hit a usage limit
         print(f"kdb {name}: the model run failed: {e}", file=sys.stderr)
         return 1
-    except (KL.LakeError, ExportError, Failed, config.ConfigError, guard.PromptTooLong, duckdb.Error) as e:
+    except (KL.LakeError, ExportError, Failed, config.ConfigError, guard.PromptTooLong, duckdb.Error, sqlite3.Error) as e:
         print(f"kdb {name}: {e}", file=sys.stderr)
         return 1
     return 0
@@ -81,13 +113,18 @@ def main(argv: list[str] | None = None) -> int:
 
 def _ingest(toml: Path, root: Path, args) -> int:
     cfg = config.load(toml)
-    agent = ingest.make_agent(config.model_from(cfg), root, config.settings_from(cfg))
     ctx = KL.open_context(toml, root, model=cfg.model)
     try:
-        done = ingest.ingest(ctx, args.pdf, agent, cfg.context, origin=args.origin)
+        agent = ingest.make_agent(config.model_from(cfg), root, config.settings_from(cfg), lake_ctx=ctx)
+        done = ingest.ingest(
+            ctx, args.pdf, agent, cfg.context, origin=args.origin, checkpoint_dir=args.checkpoint_dir
+        )
     finally:
         ctx.lake.close()
     print(f"{len(done.facts)} facts, {len(done.rows)} rows written")
+    candidates = sum(isinstance(fact, ingest.ResultFact) for fact in done.facts)
+    result_rows = sum(path.startswith("results/") for path in done.rows)
+    print(f"Results: {candidates} candidates, {result_rows} rows written")
     for problem in done.checked.errors + done.checked.warnings:
         print(f"{problem.level} {problem.rule} {problem.path}: {problem.message}")
     return 1 if done.checked.errors else 0

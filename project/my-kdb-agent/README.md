@@ -107,8 +107,34 @@ Contested claims are rows too. The instructions and the chunking are yours to im
 
 For `ask`, `query_objects` compares columns with plain equality and returns at most 50 rows unless
 you ask for more. Add tools that search: by condition term, by benchmark, or with SQL over the
-tables. Printing the citations, `--show`, `--save` and the SQLite history are yours too. `kdb
-history` says so until you write them.
+tables.
+
+`kdb history` lists completed questions, answers and citations from `kdb-history.sqlite3`,
+next to the `kdb` directory. Use `kdb history --paper <arxiv-id>` to filter by cited paper.
+New entries store the selected evidence, model, input and output token counts, kDB commit,
+lake snapshot, and conversation. Answers filed with `ask --save` include their Analysis IRI.
+
+## Replaying reviewed results
+
+After ingesting the library papers in `reviewed_results/tables.json`, run this from the project
+directory to seed missing evaluation terms and replay the reviewed table setups:
+
+```sh
+uv run --no-sync python -m kdbagent.reviewed_results reviewed_results/tables.json --apply
+```
+
+The command reads the score cells from the PDFs and verifies their locations, then uses the
+ingest writer to save missing results. Omit `--apply` to preview additions with the terms already
+seeded. Keep the reviewed inputs with the project when rebuilding the library from PDFs.
+
+For reviewed trial-count citations, preview changes to existing rows with:
+
+```sh
+uv run --no-sync python -m kdbagent.reviewed_trials reviewed_results/openvla-oft-trials.json
+```
+
+Add `--apply` to highlight and attach the quotes, then validate and ground the updated rows.
+Each manifest entry identifies the exact score cells that its quote supports.
 
 ## Submitting
 
