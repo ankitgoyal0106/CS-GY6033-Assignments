@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 import re
 
@@ -13,6 +13,7 @@ from pdfplumber.utils import cluster_objects
 TABLE_NUMBER = r"(?:[A-Z]?\d+(?:\.\d+)*|[IVXLCDM]+)"
 TABLE_CAPTION_SEPARATOR = r"[:.|∣]"
 _CAPTION = re.compile(rf"^Table\s+({TABLE_NUMBER})\s*{TABLE_CAPTION_SEPARATOR}(?:\s|$)", re.IGNORECASE)
+_CONTINUED = re.compile(rf"^Table\s+({TABLE_NUMBER})\s+\(continued\)", re.I)
 _EVALUATION = re.compile(
     r"\b(results?|performance|success rates?|accuracy|scores?|evaluation|compar(?:e|ing|ison))\b",
     re.IGNORECASE,
@@ -42,6 +43,7 @@ class ResultCell:
     page: int
     bbox: tuple[float, float, float, float]
     aggregate: bool = False
+    suite: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,7 @@ class ResultTable:
     page: int
     cells: tuple[ResultCell, ...]
     section: str | None = None
+    next_model: str | None = None
 
 
 def _lines(words: list[Word], tolerance: float = 2) -> list[list[Word]]:
@@ -351,7 +354,75 @@ def _evaluation_sections(
     return sections if len({section.section for section in sections}) == len(sections) else []
 
 
-def extract_result_tables(page: Page) -> list[ResultTable]:
+def _model_heading(words: list[Word]) -> str:
+    # Subscripts can be on a second extracted line. Read the whole heading in x order.
+    label = _text(sorted(words, key=lambda word: word["x0"]))
+    return _CITATION.sub("", re.sub(r"\s*_\s*", "-", label)).strip()
+
+
+def _suite_sections(
+    page: Page, header: list[Word], rows: list[list[Word]], caption: tuple[str, str],
+    *, left: float, right: float, first_model: str | None, continues: bool,
+) -> ResultTable | None:
+    """Recover repeated suite rows under centered model headings."""
+    if len(header) < 3 or any(word["text"].casefold() in _MODEL_HEADERS for word in header):
+        return None
+    score_left = _center(header[0]) - (_center(header[1]) - _center(header[0])) / 2
+    if score_left <= left + 8:
+        return None
+
+    groups: list[tuple[str, list[list[Word]]]] = []
+    model = first_model
+    heading: list[Word] = []
+    entries: list[list[Word]] = []
+    middle = (left + right) / 2
+    for row in rows:
+        if _center(row[0]) < score_left:
+            if not model or len(_numbers(row)) < 3:
+                return None
+            entries.append(row)
+            heading = []
+            continue
+
+        if entries:
+            groups.append((model, entries))
+            entries = []
+        if not heading:
+            model = None
+        heading.extend(row)
+        if abs((_center(heading[0]) + _center(heading[-1])) / 2 - middle) > (right - left) / 5:
+            return None
+
+        # Wait until the score row to finish a heading that may include a subscript.
+        model = _model_heading(heading)
+        if not any(char.isalpha() for char in model):
+            return None
+        if len(heading) > 8:
+            return None
+
+    if entries:
+        groups.append((model, entries))
+        heading = []
+    if len(groups) < 2 or (heading and not continues):
+        return None
+
+    cells = []
+    expected = None
+    for name, entries in groups:
+        numeric_cells = _read_cells(page, [header], header, entries, score_left=score_left)
+        suites = tuple(dict.fromkeys(cell.model for cell in numeric_cells))
+        if len(suites) != len(entries) or len(suites) < 3 or suites[-1].casefold().rstrip(".") not in _AGGREGATE_HEADERS:
+            return None
+        if expected is not None and suites != expected:
+            return None
+        expected = suites
+        cells.extend(replace(cell, model=name, suite=cell.model,
+                             aggregate=cell.model.casefold().rstrip(".") in _AGGREGATE_HEADERS)
+                     for cell in numeric_cells)
+    return ResultTable(*caption, page.page_number, tuple(cells), next_model=model if heading else None)
+
+
+def extract_result_tables(page: Page, *, previous: list[ResultTable] | None = None) -> list[ResultTable]:
     """Find ruled tables with aligned numeric columns and a nearby caption."""
     spans = defaultdict(set)
     for edge in page.horizontal_edges:
@@ -381,6 +452,29 @@ def extract_result_tables(page: Page) -> list[ResultTable]:
                  if any(word["text"].casefold() in _MODEL_HEADERS for word in line)),
                 None,
             )
+            if header is None and len(headers) == 1:
+                caption = _caption(lines, left, right, top, rules[-1], page.width)
+                continuation = None
+                if caption is None and previous:
+                    continued = next((match for line in lines if 0 < top - _line_y(line) < 65
+                                      and (match := _CONTINUED.match(_text(line)))), None)
+                    if continued:
+                        continuation = next((table for table in previous
+                                             if table.label == f"Table {continued[1].upper()}"
+                                             and table.next_model), None)
+                    if continuation is not None:
+                        caption = continuation.label, continuation.caption
+                if caption:
+                    body = [line for line in aligned if separator < _line_y(line) < rules[-1]]
+                    continues = any(_line_y(line) > rules[-1]
+                                    and _text(line).casefold() == "continued on next page" for line in lines)
+                    found = _suite_sections(
+                        page, headers[0], body, caption, left=left, right=right,
+                        first_model=continuation.next_model if continuation else None, continues=continues,
+                    )
+                    if found is not None:
+                        tables.append(found)
+                        break
             if header is None and len(headers) < 2:
                 continue
 
@@ -447,6 +541,15 @@ def render_result_tables(tables: list[ResultTable]) -> str:
             f"Structured {table.caption}" + (f" [section: {table.section}]" if table.section else ""),
             "Each cell is quoted as value @ [x0,y0,x1,y1]. Coordinates use the PDF bottom-left origin.",
         ]
+        if table.cells and table.cells[0].suite is not None:
+            columns = ", ".join(dict.fromkeys(cell.column for cell in table.cells))
+            suites = ", ".join(dict.fromkeys(cell.suite for cell in table.cells if not cell.aggregate))
+            models = ", ".join(dict.fromkeys(cell.model for cell in table.cells))
+            rows.append(f"Grouped model headings: {models}. Printed suite rows: {suites}. Columns: {columns}.")
+            rows.append("Python read the cells. Return one setup for this page and the shared columns; "
+                        "Python sets the suite from each printed suite row.")
+            blocks.append("\n".join(rows))
+            continue
         for model, cells in groupby(table.cells, key=lambda cell: cell.model):
             entries = [
                 f"{cell.column}{' (aggregate)' if cell.aggregate else ''}: "

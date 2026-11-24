@@ -465,3 +465,53 @@ def test_smolvla_alias_requires_matching_paper_and_both_quotes(tmp_path):
     missing_statement = tmp_path / real.name
     document.output(missing_statement)
     assert ingest.grounded_model_alias_facts(ingest.Paper(missing_statement, "")) == []
+
+
+
+def test_grouped_suites_keep_model_headings_on_a_continued_page():
+    source = PAPERS / "2510.13626.pdf"
+    if not source.is_file():
+        pytest.skip("requires the course-pinned LIBERO-Plus PDF")
+    with pdfplumber.open(source) as doc:
+        first, = extract_result_tables(doc.pages[30])
+        second, = extract_result_tables(doc.pages[31], previous=[first])
+        assert first.label == second.label == "Table 10"
+        observations = [cell for table in (first, second) for cell in table.cells if not cell.aggregate]
+        assert len(observations) == 352
+        tests = [(31, "OpenVLA", "Spatial", "Camera", 0.0),
+                 (32, "π 0", "Spatial", "Camera", 17.8),
+                 (32, "π 0-Fast", "Long", "Language", 43.6),
+                 (32, "Ours", "Long", "Total", 77.7)]
+        for page, model, suite, column, value in tests:
+            cell, = [cell for cell in observations
+                     if (cell.page, cell.model, cell.suite, cell.column) == (page, model, suite, column)]
+            assert cell.value == value
+            assert list(cell.bbox) in find_quote(doc.pages[page - 1], cell.quote)
+
+
+
+def test_post_training_references_keep_the_baseline_and_test_benchmark_separate():
+    source = PAPERS / "2510.13626.pdf"
+    if not source.is_file():
+        pytest.skip("requires the course-pinned LIBERO-Plus PDF")
+    facts = ingest.ChunkFacts(
+        datasets=[
+            ingest.DatasetFact(name="LIBERO-Plus", page=18, quote="test-only benchmark"),
+            ingest.DatasetFact(name="generalized dataset", page=8, quote="automated generalization pipeline"),
+            ingest.DatasetFact(name="LIBERO-Plus generalized training dataset", page=19, quote="wide range of task variations"),
+        ],
+        training=[
+            ingest.TrainingFact(model="Ours", dataset="generalized dataset", page=8,
+                                quote="Using this dataset, we conducted mixed fine-tuning starting from the official OpenVLA-OFT weights."),
+            ingest.TrainingFact(model="OpenVLA-OFT_m", dataset="LIBERO-Plus generalized training dataset", page=20,
+                                quote="Using this dataset, we performed mixed fine-tuning based on the official OpenVLA-OFT weights."),
+            ingest.TrainingFact(model="OpenVLA-OFT_m", dataset="LIBERO", page=16, quote="an unrelated training claim"),
+        ],
+    )
+    ingest.resolve_post_training_references(ingest.Paper(source, ""), facts)
+    assert [fact.name for fact in facts.datasets] == ["LIBERO-Plus"] + ["LIBERO-Plus generalized training dataset"] * 2
+    assert [(fact.model, fact.dataset) for fact in facts.training] == [
+        ("LIBERO-Plus post-trained OpenVLA-OFT", "LIBERO-Plus generalized training dataset"),
+        ("LIBERO-Plus post-trained OpenVLA-OFT", "LIBERO-Plus generalized training dataset"),
+        ("OpenVLA-OFT_m", "LIBERO"),
+    ]
