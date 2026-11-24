@@ -2747,3 +2747,44 @@ def test_ingest_highlights_the_selected_openvla_oft_cell(ctx, caplog):
     snapshot = ctx.lake.snapshot()
     assert reviewed_trials.replay(ctx, source, apply=True) == []
     assert ctx.lake.snapshot() == snapshot
+
+
+
+def test_fine_tuning_quote_separates_the_starting_weights_from_the_result():
+    source = "Using the training data, we fine-tuned a new model starting from the official OpenVLA weights."
+    original = ingest.TrainingFact(page=1, quote=source, dataset="Training data", model="OpenVLA")
+    assert ingest.training_evidence_problems(ingest.ChunkFacts(training=[original]))
+    same_model = original.model_copy(update={"starting_checkpoint": "OpenVLA"})
+    assert ingest.training_evidence_problems(ingest.ChunkFacts(training=[same_model]))
+    fine_tuned_model = same_model.model_copy(update={"model": "Post-trained OpenVLA"})
+    assert ingest.training_evidence_problems(ingest.ChunkFacts(training=[fine_tuned_model])) == []
+
+
+
+def test_ingest_retries_a_rejected_chunk_one_page_at_a_time(paper, tmp_path, caplog):
+    labels = ("Atlas Policy uses training data.", "Wilson Policy uses training data.")
+    doc = FPDF()
+    for label in labels:
+        doc.add_page()
+        doc.set_font("Helvetica", size=12)
+        doc.text(10, 20, label)
+    doc.output(str(paper))
+
+    attempts = []
+
+    def respond(messages, info):
+        prompt = next(part.content for message in messages for part in message.parts
+                      if isinstance(part, UserPromptPart))
+        pages = [page for page in (1, 2) if f"=== page {page} ===" in prompt]
+        attempts.append(pages)
+        quote = "Unsupported statement." if len(pages) == 2 else labels[pages[0] - 1]
+        output = {"models": [{"name": "Policy", "page": pages[0], "quote": quote}]}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, output)])
+
+    agent = ingest.make_agent(FunctionModel(respond), root=paper.parents[1])
+    checkpoints = tmp_path / "checkpoints"
+    result = ingest.collect_chunk_facts(agent, paper, 32768, 2, checkpoint_dir=checkpoints)
+    assert [model.quote for model in result.models] == list(labels)
+    assert attempts == [[1, 2]] * 3 + [[1], [2]]
+    assert "Unsupported statement." in caplog.text
+    assert sorted(file.name.split("-")[1:3] for file in checkpoints.glob("*.json")) == [["1", "1"], ["2", "2"]]

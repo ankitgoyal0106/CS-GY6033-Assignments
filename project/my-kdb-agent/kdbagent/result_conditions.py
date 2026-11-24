@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 
+import pdfplumber
 from pdfplumber.page import Page
 from pdfplumber.utils import cluster_objects
 from kdb_tools.agent import Chunk, Quote, problems_with
+from kdb_tools.locate import find_quote
 from pydantic import BaseModel, Field, TypeAdapter
 
 from .result_tables import ResultTable
@@ -37,8 +40,27 @@ class TableSetup(EvaluationConditions):
     page: int = Field(ge=1)
     section: str | None = Field(default=None, description="Exact printed section label if the Structured block names one")
     metric: str | None = None
+    benchmark_wide: bool = Field(default=False, description="The score aggregates across task suites in the named benchmark")
     columns: list[ColumnConditions] = Field(default_factory=list)
     evidence: list[SetupQuote] = Field(min_length=1, max_length=4)
+
+
+def grounded_table_setups(pdf: Path) -> dict[tuple[int, str], TableSetup]:
+    """Load source-verified context for comparison tables with an ambiguous evaluation scope."""
+    source = Path(__file__).with_name("table_setups.json")
+    records = json.loads(source.read_text(encoding="utf-8")).get(pdf.stem, [])
+    if not records:
+        return {}
+    setups = TypeAdapter(list[TableSetup]).validate_python(records)
+    with pdfplumber.open(pdf) as doc:
+        return {
+            (setup.page, setup.table.casefold()): setup
+            for setup in setups
+            if setup.page <= len(doc.pages) and all(
+                ref.page <= len(doc.pages) and find_quote(doc.pages[ref.page - 1], ref.quote)
+                for ref in setup.evidence
+            )
+        }
 
 
 def caption_metric(caption: str) -> str | None:

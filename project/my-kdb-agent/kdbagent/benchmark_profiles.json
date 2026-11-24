@@ -5,7 +5,8 @@
       "https://kdb.aegean.ai/robotics/benchmarks/libero-spatial",
       "https://kdb.aegean.ai/robotics/benchmarks/libero-object",
       "https://kdb.aegean.ai/robotics/benchmarks/libero-goal",
-      "https://kdb.aegean.ai/robotics/benchmarks/libero-long"
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-long",
+      "https://kdb.aegean.ai/robotics/benchmarks/libero"
     ],
     "conditions": {
       "task": {
@@ -83,6 +84,31 @@
         "paper": "2506.01844",
         "page": 11,
         "quote": "correspond to different settings (e.g., spatial, object, goal, long-horizon)"
+      }
+    }
+  },
+  {
+    "benchmark": "https://kdb.aegean.ai/robotics/benchmarks/libero-plus",
+    "suites": [
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-spatial",
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-object",
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-goal",
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-long",
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-plus"
+    ],
+    "for_paper": "2510.13626",
+    "conditions": {
+      "task": {
+        "value": "https://kdb.aegean.ai/robotics/tasks/manipulation",
+        "paper": "2510.13626",
+        "page": 18,
+        "quote": "We began with the 40 evaluation tasks from LIBERO and generated 500 instances for each of the four generalization sub-tasks (Spatial, Object, Goal, Long) across the seven generalization dimensions"
+      },
+      "embodiment": {
+        "value": "https://kdb.aegean.ai/robotics/embodiments/franka-panda",
+        "paper": "2502.19645",
+        "page": 5,
+        "quote": "which features a Franka Emika Panda arm in simulation"
       }
     }
   }

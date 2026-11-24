@@ -32,7 +32,7 @@ from kdb_tools.media import sha256_of
 from kdb_tools.tools import Checked, KdbTools, Match
 from kdb_tools.validate import ancestors, normalize_name
 from physical_ai_kdb.rules import missing_conditions, vla
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError
 from pydantic_ai import Agent, RunContext
 from kdb_tools.annotate import highlight
 import re
@@ -41,14 +41,14 @@ from kdb_tools.actions.objects import RegisterMedia, UpsertObjects
 import hashlib
 from pydantic_ai import ModelRetry
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.exceptions import AgentRunError
+from pydantic_ai.exceptions import AgentRunError, ToolRetryError, UnexpectedModelBehavior
 from pydantic_ai.usage import UsageLimits
 
 from .disputes import Dispute, PriorClaim, find_prior_claims as lookup_prior_claims, write_disputes
 from .request_guard import request_size_guard
 from .result_conditions import (
     EvaluationConditions, TableSetup, caption_metric, grounded_benchmark_conditions,
-    is_collective_trial_count, setup_excerpts, setup_prose,
+    grounded_table_setups, is_collective_trial_count, setup_excerpts, setup_prose,
 )
 from .result_tables import TABLE_CAPTION_SEPARATOR, TABLE_NUMBER, ResultTable, extract_result_tables, render_result_tables
 
@@ -98,15 +98,30 @@ class DatasetFact(Quote):
     embodiments: list[str] = Field(default_factory=list)
     tasks: list[str] = Field(default_factory=list)
     modalities: list[str] = Field(default_factory=list)
+    evaluation_only: bool = False
 
 
 class TrainingFact(Quote):
     model: str
     dataset: str
     role: str | None = None
+    starting_checkpoint: str | None = None
+
+
+class PostTrainingProfile(BaseModel):
+    starting_checkpoint: str
+    resulting_model: str
+    training_dataset: str
+    dataset_labels: list[str]
+    model_group_labels: list[str] = Field(default_factory=list)
+    training_evidence: list[Quote] = Field(min_length=1)
+    context_evidence: list[Quote] = Field(min_length=1)
 
 
 class ResultFact(Quote, EvaluationConditions):
+    _structured_comparison_cell: bool = PrivateAttr(default=False)
+    _benchmark_wide: bool = PrivateAttr(default=False)
+
     model: str
     value: float
     metric: str
@@ -148,15 +163,29 @@ Extract information into these categories:
 
 1. models:
    Models described in the paper, including their names,
-   aliases, descriptions, and model classes.
+   aliases, descriptions, and model classes. A starting checkpoint, a post-trained
+   checkpoint, and a dataset are distinct entities. Never add a dataset shorthand
+   as a model alias, even when it appears in the same sentence.
 
 2. datasets:
    Datasets described in the paper, including their names,
-   collection methods, embodiments, tasks, and modalities.
+   collection methods, embodiments, tasks, and modalities. Mark evaluation_only when
+   a source explicitly identifies a test-only or evaluation-only benchmark; cite that
+   statement and cite the separate collection method as a second dataset fact.
+   A benchmark created by programmatically perturbing existing tasks is programmatically
+   generated. Human demonstrations in the source benchmark do not make the new evaluation
+   instances teleoperated data.
 
 3. training:
    Explicit relationships between models and datasets,
-   including the dataset's training role when reported.
+   including the dataset's training role when reported. When fine-tuning starts
+   from existing weights, model names the resulting checkpoint, and
+   starting_checkpoint names the original weights. Give the resulting checkpoint
+   a descriptive paper-specific name if it has no printed name. Use the passage
+   establishing the starting weights as evidence, and use nearby text to identify
+   the actual training dataset. A benchmark used to measure the outcome does not
+   train the model. An official starting checkpoint did not receive the paper's
+   new training; only the resulting checkpoint did.
 
 4. results:
    Candidates for numerical experimental results, including the model,
@@ -171,6 +200,14 @@ Extract information into these categories:
    simulation may share tasks but have different setups. Use trial counts only at the
    scope reported for each score. A total across several columns is not a per-score
    count. Python supplies the model names, scores and boxes for cells in a Structured block.
+   In grouped tables with printed suite rows, return one table_setups entry per
+   page and leave suite and model labels to Python. Map each condition column to
+   its printed header, including perturbations and scope. When a total summarizes
+   multiple perturbations for a suite, use the parent Perturbation term for its
+   column; the total is not an unperturbed score. In a comparison table whose
+   scores aggregate across suites, set benchmark_wide and name the benchmark
+   supported by the text. Leave suite empty for benchmark-wide scores. Arrow
+   rows are percentage-point changes; report only the primary success rates.
    Use results for prose and for tables whose setup differs by model row.
    If a printed results table has no Structured block, return its individual score cells
    in results. Pair each model row with each evaluation column, including any group
@@ -270,7 +307,7 @@ def extraction_instructions(root: Path | None) -> str:
             "result benchmark or suite": result_folders["benchmark"],
             "result embodiment": result_folders["embodiment"],
             "result perturbation": result_folders["perturbation"],
-            "dataset collection": ("vla-datasets/collection",),
+            "dataset collection": ("datasets/collection", "vla-datasets/collection"),
             "training role": ("datasets/roles", "vla-datasets/roles"),
         }
         for field, folders in term_folders.items():
@@ -295,6 +332,36 @@ def lookup_chunk_pdf(chunk: Chunk, page: int, text: str) -> Match:
     if not boxes:
         return Match(False, note=f"No exact match on PDF page {page}. Copy the evidence from the current chunk.")
     return Match(True, boxes=boxes)
+
+
+_STARTING_WEIGHTS = re.compile(
+    r"\b(?:starting from|initializ(?:ed|ing) from|based on)\s+(?:the\s+)?"
+    r"(?:(?:official|original|pre[- ]?trained)\s+)*([\w][\w.+-]*(?:\s+[\w][\w.+-]*){0,3}?)\s+weights\b",
+    re.I,
+)
+_TEST_ONLY = re.compile(r"\b(?:test|evaluation)[-\s]+only\b", re.I)
+
+
+def quoted_starting_checkpoint(quote: str) -> str | None:
+    match = _STARTING_WEIGHTS.search(quote)
+    if match and any(char.isupper() or char.isdigit() for char in match[1]):
+        return match[1]
+    return None
+
+
+def training_evidence_problems(out: ChunkFacts) -> list[str]:
+    problems = [
+        f"{fact.name}: evaluation_only requires evidence that explicitly says test-only or evaluation-only"
+        for fact in out.datasets if fact.evaluation_only and not _TEST_ONLY.search(fact.quote)
+    ]
+    for fact in out.training:
+        starting = quoted_starting_checkpoint(fact.quote)
+        if starting is not None and normalize_name(fact.starting_checkpoint or "") != normalize_name(starting):
+            problems.append(f"{fact.model}: {starting} is the starting checkpoint in the quote. "
+                            "Set starting_checkpoint to that name and model to the resulting trained variant.")
+        elif starting is not None and normalize_name(fact.model) == normalize_name(starting):
+            problems.append(f"{fact.model}: the starting weights and the new trained variant need distinct names.")
+    return problems
 
 
 def make_agent(
@@ -352,8 +419,10 @@ def make_agent(
 
         @agent.output_validator
         def verify_result_values(ctx, out: ChunkFacts) -> ChunkFacts:
-            problems = []
+            if problems := training_evidence_problems(out):
+                raise ModelRetry("Correct the dataset or training evidence:\n" + "\n".join(problems))
 
+            problems = []
             for fact in out.results:
                 try:
                     locate_result_value(tools, ctx.deps.document.stem, fact)
@@ -434,7 +503,11 @@ def pdf_chunks(
     """Retain source page numbers and include bounded setup context from the preceding page."""
     with pdfplumber.open(pdf) as document:
         texts = [page.extract_text(x_tolerance=1) or "" for page in document.pages]
-        tables_by_page = [extract_result_tables(page) for page in document.pages]
+        tables_by_page = []
+        previous = []
+        for page in document.pages:
+            previous = extract_result_tables(page, previous=previous)
+            tables_by_page.append(previous)
         layouts = [render_result_tables(tables) for tables in tables_by_page]
         prose = texts
         if any(layouts):
@@ -501,13 +574,13 @@ def table_results(
         remaining = [
             cell for cell in table.cells
             if not cell.aggregate and (cell.page, cell.bbox) not in occupied
-            and not any(
+            and (table.comparison_bounds is not None or not any(
                 fact.page == cell.page and fact.cell_bbox and
                 all(abs(a - b) <= 1 for a, b in zip(fact.cell_bbox, cell.bbox))
                 for fact in extracted.results
-            )
+            ))
         ]
-        if not remaining:
+        if not remaining and table.comparison_bounds is None:
             continue
         candidates = [
             setup for setup in extracted.table_setups
@@ -561,16 +634,70 @@ def table_results(
         if len(columns) != len(setup.columns) or columns.keys() - {cell.column for cell in table.cells}:
             logger.warning("PDF page %s, %s: invalid column mapping", table.page, table.label)
             continue
+        if setup.benchmark_wide and not setup.benchmark:
+            logger.warning("PDF page %s, %s: benchmark-wide scores need a benchmark", table.page, table.label)
+            continue
+        if table.comparison_bounds is not None:
+            # Keep the regular score grid and exclude arrow rows from the result table.
+            extracted.results = [
+                fact for fact in extracted.results
+                if not (fact.page == table.page and fact.cell_bbox and inside(fact.cell_bbox, table.comparison_bounds))
+            ]
         for cell in remaining:
             conditions = {**shared, **columns.get(cell.column, {})}
+            benchmark_wide = cell.suite is None and setup.benchmark_wide
+            if cell.suite is not None:
+                conditions["suite"] = cell.suite
+            elif benchmark_wide:
+                conditions["suite"] = conditions["benchmark"]
+            if cell.suite is not None or table.comparison_bounds is not None:
+                conditions.setdefault("trials_reported", conditions.get("trials") is not None)
             if conditions.get("trials_reported") is False:
                 conditions.pop("trials", None)
-            facts.append(ResultFact(
+            fact = ResultFact(
                 model=cell.model, value=cell.value, quote=cell.quote, page=cell.page,
                 cell_bbox=list(cell.bbox), metric=metric, **conditions,
-            ))
+            )
+            fact._structured_comparison_cell = cell.suite is not None or table.comparison_bounds is not None
+            fact._benchmark_wide = benchmark_wide
+            facts.append(fact)
             occupied.add((cell.page, cell.bbox))
     return facts
+
+
+def extract_page_chunks(
+    agent: Agent[Chunk, ChunkFacts], pdf: Path, context: int, pages_per_chunk: int,
+    checkpoint_dir: Path | None,
+) -> Iterator[tuple[PdfChunk, str, ChunkFacts]]:
+    """Retry a rejected batch one page at a time, keeping validated checkpoints."""
+    def run(chunk: PdfChunk, prompt: str) -> ChunkFacts:
+        try:
+            guard.check(INSTRUCTIONS + "\n" + prompt, context - 2048)
+            if checkpoint_dir is not None:
+                return extract_checkpointed(agent, chunk, prompt, context, checkpoint_dir)
+            return extract(agent, pdf, chunk.pages, prompt, context=context)
+        except (AgentRunError, guard.PromptTooLong) as error:
+            cause = error.__cause__
+            detail = f": {str(cause)[:700]}" if isinstance(cause, (ToolRetryError, ModelRetry)) else ""
+            logger.warning("Extraction failed for %s on PDF pages %s%s", pdf.name, chunk.pages, detail)
+            raise
+
+    single_pages = None
+    for chunk, prompt in pdf_chunks(pdf, pages_per_chunk, context=context):
+        try:
+            result = run(chunk, prompt)
+        except UnexpectedModelBehavior as error:
+            if len(chunk.pages) == 1 or not isinstance(error.__cause__, (ToolRetryError, ModelRetry)):
+                raise
+            logger.warning("Retrying PDF pages %s individually", chunk.pages)
+            if single_pages is None:
+                single_pages = {page.pages[0]: (page, text)
+                                for page, text in pdf_chunks(pdf, 1, context=context)}
+            for number in chunk.pages:
+                page, text = single_pages[number]
+                yield page, text, run(page, text)
+        else:
+            yield chunk, prompt, result
 
 
 def collect_chunk_facts(
@@ -587,20 +714,23 @@ def collect_chunk_facts(
 
     collected = ChunkFacts()
     occupied = set(existing_cells or ())
+    verified_setups = grounded_table_setups(pdf)
 
-    for chunk, prompt in pdf_chunks(pdf, pages_per_chunk, context=context):
-        try:
-            # Reserve space for instructions and the model's response.
-            guard.check(INSTRUCTIONS + "\n" + prompt, context - 2048)
-            if checkpoint_dir is None:
-                result = extract(agent, pdf, chunk.pages, prompt, context=context)
-            else:
-                result = extract_checkpointed(agent, chunk, prompt, context, checkpoint_dir)
-        except (AgentRunError, guard.PromptTooLong):
-            logger.warning("Extraction failed for %s on PDF pages %s", pdf.name, chunk.pages)
-            raise
+    for chunk, prompt, result in extract_page_chunks(agent, pdf, context, pages_per_chunk, checkpoint_dir):
+        for table in chunk.tables:
+            if table.comparison_bounds is None:
+                continue
+            key = table.page, table.label.casefold()
+            if setup := verified_setups.get(key):
+                result.table_setups = [
+                    item for item in result.table_setups if (item.page, item.table.strip().casefold()) != key
+                ]
+                result.table_setups.append(setup)
+                chunk.setup_pages.extend(ref.page for ref in setup.evidence)
 
-        result.results.extend(table_results(chunk, result, occupied, suite_sources=suite_sources))
+        # table_results may replace raw model cells in a recognized score grid.
+        parsed = table_results(chunk, result, occupied, suite_sources=suite_sources)
+        result.results.extend(parsed)
 
         # Flag likely tables whose scores never reached the writer.
         result_pages = {fact.page for fact in result.results} | {table.page for table in chunk.tables}
@@ -664,6 +794,47 @@ def grounded_model_alias_facts(paper: Paper) -> list[ModelFact]:
     return facts
 
 
+def resolve_post_training_references(paper: Paper, extracted: ChunkFacts) -> None:
+    """Unify paper-local names only when the cited training passages establish their roles."""
+    data = json.loads(Path(__file__).with_name("post_training_profiles.json").read_text(encoding="utf-8"))
+    record = data.get(paper.arxiv_id)
+    if record is None:
+        return
+
+    profile = PostTrainingProfile.model_validate(record)
+    sources = [*profile.training_evidence, *profile.context_evidence]
+    with pdfplumber.open(paper.pdf) as document:
+        if not all(1 <= src.page <= len(document.pages) and find_pdf_boxes(document.pages[src.page - 1], src.quote)
+                   for src in sources):
+            logger.warning("Could not verify the post-training profile for %s", paper.arxiv_id)
+            return
+
+    labels = {normalize_name(label) for label in [profile.training_dataset, *profile.dataset_labels]}
+    extracted.datasets = [
+        fact.model_copy(update={
+            "name": profile.training_dataset,
+            "aliases": [alias for alias in fact.aliases if normalize_name(alias) not in labels],
+        }) if normalize_name(fact.name) in labels else fact
+        for fact in extracted.datasets
+    ]
+    anchors = {(src.page, " ".join(src.quote.split())) for src in profile.training_evidence}
+    excluded_groups = {normalize_name(label) for label in profile.model_group_labels}
+    extracted.models = [
+        fact.model_copy(update={"name": profile.resulting_model, "aliases": []})
+        if (fact.page, " ".join(fact.quote.split())) in anchors else fact
+        for fact in extracted.models if normalize_name(fact.name) not in excluded_groups
+    ]
+    extracted.facts = [fact for fact in extracted.facts if normalize_name(fact.entity) not in excluded_groups]
+    extracted.training = [
+        fact.model_copy(update={
+            "model": profile.resulting_model,
+            "dataset": profile.training_dataset,
+            "starting_checkpoint": profile.starting_checkpoint,
+        }) if (fact.page, " ".join(fact.quote.split())) in anchors else fact
+        for fact in extracted.training
+    ]
+
+
 def ingest(
     ctx: Context, pdf: Path, agent: Agent, context: int, pages_per_chunk: int = 3, origin: str | None = None,
     *, checkpoint_dir: Path | None = None,
@@ -699,9 +870,30 @@ def ingest(
         suite_sources=grounded_suite_sources(ctx.root, paper.pdf),
     )
 
+    resolve_post_training_references(paper, extracted)
+
+    # A paper with one explicitly described post-trained checkpoint can identify its “Ours” rows.
+    derived_facts = [
+        ModelFact(name=fact.model, page=fact.page, quote=fact.quote)
+        for fact in extracted.training
+        if (starting := quoted_starting_checkpoint(fact.quote))
+        and normalize_name(fact.starting_checkpoint or "") == normalize_name(starting)
+        and normalize_name(fact.model) != normalize_name(starting)
+        and normalize_name(fact.model) not in PAPER_LOCAL_MODEL_LABELS
+    ]
+    derived_names = {normalize_name(fact.name): fact.name for fact in derived_facts}
+    if len(derived_names) == 1:
+        name = next(iter(derived_names.values()))
+        extracted.results = [
+            fact.model_copy(update={"model": name})
+            if fact._structured_comparison_cell and normalize_name(fact.model) in PAPER_LOCAL_MODEL_LABELS else fact
+            for fact in extracted.results
+        ]
+
     # Resolve grounded model aliases before matching extracted model names.
     facts = [
         *grounded_model_alias_facts(paper),
+        *derived_facts,
         *extracted.facts,
         *extracted.models,
         *extracted.datasets,
@@ -1076,10 +1268,13 @@ def make_iri(ctx: Context, table: str, name: str) -> str:
 
 def entity_row(
     ctx: Context, table: Literal["models", "datasets"], name: str, aliases: list[str],
-    labels: dict[str, set[str]], rows: dict[str, dict],
+    labels: dict[str, set[str]], rows: dict[str, dict], blocked_labels: set[str],
 ) -> dict | None:
     """Resolve a name and its explicit aliases before deciding whether to insert a row."""
-    names = [item.strip() for item in (name, *aliases)]
+    if normalize_name(name) in blocked_labels:
+        logger.warning("Skipped %s fact for %r: the name belongs to another entity type", table, name)
+        return None
+    names = [name.strip(), *(alias.strip() for alias in aliases if normalize_name(alias) not in blocked_labels)]
     matches = {iri for item in names for iri in labels.get(normalize_name(item), ())}
     if len(matches) > 1:
         logger.warning("Skipped %s fact for %r: names match multiple rows", table, name)
@@ -1123,10 +1318,11 @@ def build_model_rows(
         return {}
     models = {}
     labels = known_entity_labels(ctx, "models", models)
+    blocked = set(known_entity_labels(ctx, "datasets", {})) | PAPER_LOCAL_MODEL_LABELS
 
     for fact, ev in facts:
         name, aliases = (fact.name, fact.aliases) if isinstance(fact, ModelFact) else (fact.entity, [])
-        row = entity_row(ctx, "models", name, aliases, labels, models)
+        row = entity_row(ctx, "models", name, aliases, labels, models, blocked)
         if row is not None and ev not in row["evidence"]:
             row["evidence"].append(ev)
 
@@ -1144,10 +1340,11 @@ def build_dataset_rows(
         return {}
     datasets = {}
     labels = known_entity_labels(ctx, "datasets", datasets)
+    blocked = set(known_entity_labels(ctx, "models", {}))
     ontology_root = ctx.root / "ontology"
 
     for fact, ev in facts:
-        row = entity_row(ctx, "datasets", fact.name, fact.aliases, labels, datasets)
+        row = entity_row(ctx, "datasets", fact.name, fact.aliases, labels, datasets, blocked)
         if row is None:
             continue
         row.setdefault("collection", [])
@@ -1159,7 +1356,7 @@ def build_dataset_rows(
         # Resolve collection methods to ontology Term IRIs.
         for method in fact.collection:
             try:
-                method_iri = resolve_ontology_iri(ontology_root, "vla-datasets/collection", method)
+                method_iri = resolve_ontology_iri(ontology_root, "vla-datasets/collection", method, "datasets/collection")
             except ValueError:
                 logger.warning("Skipped collection method %r for dataset %r: unresolved ontology term", method, fact.name)
                 continue
@@ -1211,7 +1408,9 @@ def build_training_rows(
         models = model_labels.get(normalize_name(fact.model), set())
         datasets = dataset_labels.get(normalize_name(fact.dataset), set())
         roles = training_roles(ctx.root, fact.role)
-        if len(datasets) != 1:
+        if normalize_name(fact.model) in PAPER_LOCAL_MODEL_LABELS:
+            problem = "paper-local model label has no resolved identity"
+        elif len(datasets) != 1:
             problem = "dataset is ambiguous" if datasets else "dataset row is missing"
         elif len(models) > 1:
             problem = "model is ambiguous"
@@ -1438,7 +1637,9 @@ def build_result_rows(
         parent = benchmarks.get(suite)
         # Extraction can put the suite in both fields. Its declared parent
         # is the benchmark in that case, just as when the benchmark is absent.
-        if parent is not None and (not fact.benchmark or conditions.get("benchmark") == suite):
+        if parent is not None and (
+            not fact.benchmark or (conditions.get("benchmark") == suite and not fact._benchmark_wide)
+        ):
             conditions["benchmark"], label = parent
             fact = fact.model_copy(update={"benchmark": label})
 
@@ -1572,6 +1773,15 @@ def write_rows(
     datasets = build_dataset_rows(ctx, dataset_facts)
     new_model_facts = []
     results = build_result_rows(ctx, paper, result_facts, models, new_model_facts)
+    test_only_datasets = {
+        normalize_name(label)
+        for fact, _ in dataset_facts if _TEST_ONLY.search(fact.quote)
+        for label in (fact.name, *fact.aliases)
+    }
+    training_facts = [
+        (fact, ev) for fact, ev in training_facts
+        if normalize_name(fact.dataset) not in test_only_datasets
+    ]
     training = build_training_rows(ctx, paper, training_facts, models, datasets, new_model_facts)
     saved_result_evidence = [evidence for row in results.values() for evidence in row["evidence"]]
     highlights = [
