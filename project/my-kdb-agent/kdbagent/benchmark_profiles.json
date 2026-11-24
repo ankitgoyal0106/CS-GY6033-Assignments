@@ -5,7 +5,8 @@
       "https://kdb.aegean.ai/robotics/benchmarks/libero-spatial",
       "https://kdb.aegean.ai/robotics/benchmarks/libero-object",
       "https://kdb.aegean.ai/robotics/benchmarks/libero-goal",
-      "https://kdb.aegean.ai/robotics/benchmarks/libero-long"
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-long",
+      "https://kdb.aegean.ai/robotics/benchmarks/libero"
     ],
     "conditions": {
       "task": {
@@ -92,7 +93,8 @@
       "https://kdb.aegean.ai/robotics/benchmarks/libero-spatial",
       "https://kdb.aegean.ai/robotics/benchmarks/libero-object",
       "https://kdb.aegean.ai/robotics/benchmarks/libero-goal",
-      "https://kdb.aegean.ai/robotics/benchmarks/libero-long"
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-long",
+      "https://kdb.aegean.ai/robotics/benchmarks/libero-plus"
     ],
     "for_paper": "2510.13626",
     "conditions": {

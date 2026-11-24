@@ -5,7 +5,8 @@
     "training_dataset": "LIBERO-Plus generalized training dataset",
     "dataset_labels": [
       "generalized dataset",
-      "generalized training dataset"
+      "generalized training dataset",
+      "LIBERO generalized training dataset"
     ],
     "training_evidence": [
       {
@@ -29,7 +30,14 @@
       {
         "page": 19,
         "quote": "The generalized training dataset consists of over 20,000 successful trajectories, covering a wide range of task variations and environment configurations."
+      },
+      {
+        "page": 15,
+        "quote": "B.2 OpenVLA (Kim et al., 2024) and OpenVLA-OFTs (Kim et al., 2025)"
       }
+    ],
+    "model_group_labels": [
+      "OpenVLA-OFTs"
     ]
   }
 }

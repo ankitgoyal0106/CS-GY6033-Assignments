@@ -48,7 +48,7 @@ from .disputes import Dispute, PriorClaim, find_prior_claims as lookup_prior_cla
 from .request_guard import request_size_guard
 from .result_conditions import (
     EvaluationConditions, TableSetup, caption_metric, grounded_benchmark_conditions,
-    is_collective_trial_count, setup_excerpts, setup_prose,
+    grounded_table_setups, is_collective_trial_count, setup_excerpts, setup_prose,
 )
 from .result_tables import TABLE_CAPTION_SEPARATOR, TABLE_NUMBER, ResultTable, extract_result_tables, render_result_tables
 
@@ -113,12 +113,14 @@ class PostTrainingProfile(BaseModel):
     resulting_model: str
     training_dataset: str
     dataset_labels: list[str]
+    model_group_labels: list[str] = Field(default_factory=list)
     training_evidence: list[Quote] = Field(min_length=1)
     context_evidence: list[Quote] = Field(min_length=1)
 
 
 class ResultFact(Quote, EvaluationConditions):
-    _grouped_suite_cell: bool = PrivateAttr(default=False)
+    _structured_comparison_cell: bool = PrivateAttr(default=False)
+    _benchmark_wide: bool = PrivateAttr(default=False)
 
     model: str
     value: float
@@ -202,7 +204,10 @@ Extract information into these categories:
    page and leave suite and model labels to Python. Map each condition column to
    its printed header, including perturbations and scope. When a total summarizes
    multiple perturbations for a suite, use the parent Perturbation term for its
-   column; the total is not an unperturbed score.
+   column; the total is not an unperturbed score. In a comparison table whose
+   scores aggregate across suites, set benchmark_wide and name the benchmark
+   supported by the text. Leave suite empty for benchmark-wide scores. Arrow
+   rows are percentage-point changes; report only the primary success rates.
    Use results for prose and for tables whose setup differs by model row.
    If a printed results table has no Structured block, return its individual score cells
    in results. Pair each model row with each evaluation column, including any group
@@ -569,13 +574,13 @@ def table_results(
         remaining = [
             cell for cell in table.cells
             if not cell.aggregate and (cell.page, cell.bbox) not in occupied
-            and not any(
+            and (table.comparison_bounds is not None or not any(
                 fact.page == cell.page and fact.cell_bbox and
                 all(abs(a - b) <= 1 for a, b in zip(fact.cell_bbox, cell.bbox))
                 for fact in extracted.results
-            )
+            ))
         ]
-        if not remaining:
+        if not remaining and table.comparison_bounds is None:
             continue
         candidates = [
             setup for setup in extracted.table_setups
@@ -629,10 +634,23 @@ def table_results(
         if len(columns) != len(setup.columns) or columns.keys() - {cell.column for cell in table.cells}:
             logger.warning("PDF page %s, %s: invalid column mapping", table.page, table.label)
             continue
+        if setup.benchmark_wide and not setup.benchmark:
+            logger.warning("PDF page %s, %s: benchmark-wide scores need a benchmark", table.page, table.label)
+            continue
+        if table.comparison_bounds is not None:
+            # Keep the regular score grid and exclude arrow rows from the result table.
+            extracted.results = [
+                fact for fact in extracted.results
+                if not (fact.page == table.page and fact.cell_bbox and inside(fact.cell_bbox, table.comparison_bounds))
+            ]
         for cell in remaining:
             conditions = {**shared, **columns.get(cell.column, {})}
+            benchmark_wide = cell.suite is None and setup.benchmark_wide
             if cell.suite is not None:
                 conditions["suite"] = cell.suite
+            elif benchmark_wide:
+                conditions["suite"] = conditions["benchmark"]
+            if cell.suite is not None or table.comparison_bounds is not None:
                 conditions.setdefault("trials_reported", conditions.get("trials") is not None)
             if conditions.get("trials_reported") is False:
                 conditions.pop("trials", None)
@@ -640,7 +658,8 @@ def table_results(
                 model=cell.model, value=cell.value, quote=cell.quote, page=cell.page,
                 cell_bbox=list(cell.bbox), metric=metric, **conditions,
             )
-            fact._grouped_suite_cell = cell.suite is not None
+            fact._structured_comparison_cell = cell.suite is not None or table.comparison_bounds is not None
+            fact._benchmark_wide = benchmark_wide
             facts.append(fact)
             occupied.add((cell.page, cell.bbox))
     return facts
@@ -695,9 +714,23 @@ def collect_chunk_facts(
 
     collected = ChunkFacts()
     occupied = set(existing_cells or ())
+    verified_setups = grounded_table_setups(pdf)
 
     for chunk, prompt, result in extract_page_chunks(agent, pdf, context, pages_per_chunk, checkpoint_dir):
-        result.results.extend(table_results(chunk, result, occupied, suite_sources=suite_sources))
+        for table in chunk.tables:
+            if table.comparison_bounds is None:
+                continue
+            key = table.page, table.label.casefold()
+            if setup := verified_setups.get(key):
+                result.table_setups = [
+                    item for item in result.table_setups if (item.page, item.table.strip().casefold()) != key
+                ]
+                result.table_setups.append(setup)
+                chunk.setup_pages.extend(ref.page for ref in setup.evidence)
+
+        # table_results may replace raw model cells in a recognized score grid.
+        parsed = table_results(chunk, result, occupied, suite_sources=suite_sources)
+        result.results.extend(parsed)
 
         # Flag likely tables whose scores never reached the writer.
         result_pages = {fact.page for fact in result.results} | {table.page for table in chunk.tables}
@@ -785,6 +818,13 @@ def resolve_post_training_references(paper: Paper, extracted: ChunkFacts) -> Non
         for fact in extracted.datasets
     ]
     anchors = {(src.page, " ".join(src.quote.split())) for src in profile.training_evidence}
+    excluded_groups = {normalize_name(label) for label in profile.model_group_labels}
+    extracted.models = [
+        fact.model_copy(update={"name": profile.resulting_model, "aliases": []})
+        if (fact.page, " ".join(fact.quote.split())) in anchors else fact
+        for fact in extracted.models if normalize_name(fact.name) not in excluded_groups
+    ]
+    extracted.facts = [fact for fact in extracted.facts if normalize_name(fact.entity) not in excluded_groups]
     extracted.training = [
         fact.model_copy(update={
             "model": profile.resulting_model,
@@ -846,7 +886,7 @@ def ingest(
         name = next(iter(derived_names.values()))
         extracted.results = [
             fact.model_copy(update={"model": name})
-            if fact._grouped_suite_cell and normalize_name(fact.model) in PAPER_LOCAL_MODEL_LABELS else fact
+            if fact._structured_comparison_cell and normalize_name(fact.model) in PAPER_LOCAL_MODEL_LABELS else fact
             for fact in extracted.results
         ]
 
@@ -1597,7 +1637,9 @@ def build_result_rows(
         parent = benchmarks.get(suite)
         # Extraction can put the suite in both fields. Its declared parent
         # is the benchmark in that case, just as when the benchmark is absent.
-        if parent is not None and (not fact.benchmark or conditions.get("benchmark") == suite):
+        if parent is not None and (
+            not fact.benchmark or (conditions.get("benchmark") == suite and not fact._benchmark_wide)
+        ):
             conditions["benchmark"], label = parent
             fact = fact.model_copy(update={"benchmark": label})
 

@@ -54,6 +54,7 @@ class ResultTable:
     cells: tuple[ResultCell, ...]
     section: str | None = None
     next_model: str | None = None
+    comparison_bounds: tuple[float, float, float, float] | None = None
 
 
 def _lines(words: list[Word], tolerance: float = 2) -> list[list[Word]]:
@@ -354,6 +355,35 @@ def _evaluation_sections(
     return sections if len({section.section for section in sections}) == len(sections) else []
 
 
+def _is_change_row(row: list[Word]) -> bool:
+    """Recognize a row made up of arrows, numeric changes and empty-cell marks."""
+    text = _text(row)
+    tokens = _DIRECTION.sub("", text).split()
+    return (
+        bool(_DIRECTION.search(text))
+        and any(_SCORE.fullmatch(token) for token in tokens)
+        and all(_SCORE.fullmatch(token) or token in {"-", "–", "—"} for token in tokens)
+    )
+
+
+def _comparison_scores(
+    page: Page, header: list[Word], body: list[list[Word]], left: float,
+) -> tuple[ResultCell, ...]:
+    """Use the regular score grid for tables with separate change rows."""
+    if len(header) < 2 or not any(_is_change_row(row) for row in body):
+        return ()
+    score_header = header[1:] if header[0]["text"].casefold() in _MODEL_HEADERS else header
+    if len(score_header) < 2:
+        return ()
+    score_left = _center(score_header[0]) - (_center(score_header[1]) - _center(score_header[0])) / 2
+    if score_left <= left + 8:
+        return ()
+    primary = [row for row in body if not _is_change_row(row)]
+    if not primary or any(_center(row[0]) >= score_left for row in primary):
+        return ()
+    return _read_cells(page, [score_header], score_header, primary, score_left=score_left)
+
+
 def _model_heading(words: list[Word]) -> str:
     # Subscripts can be on a second extracted line. Read the whole heading in x order.
     label = _text(sorted(words, key=lambda word: word["x0"]))
@@ -452,6 +482,18 @@ def extract_result_tables(page: Page, *, previous: list[ResultTable] | None = No
                  if any(word["text"].casefold() in _MODEL_HEADERS for word in line)),
                 None,
             )
+            if len(headers) == 1 and (header is None or header[0]["text"].casefold() in _MODEL_HEADERS):
+                caption = _caption(lines, left, right, top, rules[-1], page.width)
+                if caption:
+                    # Combine subscripted model labels with their score row before reading columns.
+                    body = _lines([
+                        word for word in span_words if separator < (word["top"] + word["bottom"]) / 2 < rules[-1]
+                    ], tolerance=4)
+                    scores = _comparison_scores(page, headers[0], body, left)
+                    if scores:
+                        bounds = (left, page.height - rules[-1], right, page.height - top)
+                        tables.append(ResultTable(*caption, page.page_number, scores, comparison_bounds=bounds))
+                        break
             if header is None and len(headers) == 1:
                 caption = _caption(lines, left, right, top, rules[-1], page.width)
                 continuation = None
@@ -541,6 +583,14 @@ def render_result_tables(tables: list[ResultTable]) -> str:
             f"Structured {table.caption}" + (f" [section: {table.section}]" if table.section else ""),
             "Each cell is quoted as value @ [x0,y0,x1,y1]. Coordinates use the PDF bottom-left origin.",
         ]
+        if table.comparison_bounds is not None:
+            models = ", ".join(dict.fromkeys(cell.model for cell in table.cells))
+            columns = ", ".join(dict.fromkeys(cell.column for cell in table.cells))
+            rows.append(f"Model rows: {models}. Score columns: {columns}.")
+            rows.append("Python read the primary score cells and their coordinates. "
+                        "Return one setup for the table. The arrow-marked change rows were excluded.")
+            blocks.append("\n".join(rows))
+            continue
         if table.cells and table.cells[0].suite is not None:
             columns = ", ".join(dict.fromkeys(cell.column for cell in table.cells))
             suites = ", ".join(dict.fromkeys(cell.suite for cell in table.cells if not cell.aggregate))

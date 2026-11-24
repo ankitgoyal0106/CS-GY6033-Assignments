@@ -7,7 +7,7 @@ from kdb_tools.locate import find_quote
 
 from kdbagent import ingest
 from kdbagent.reviewed_results import Manifest, _reviewed_table
-from kdbagent.result_tables import extract_result_tables
+from kdbagent.result_tables import _is_change_row, extract_result_tables
 
 
 PAPERS = Path(__file__).resolve().parents[1] / "kdb" / "papers"
@@ -495,9 +495,16 @@ def test_post_training_references_keep_the_baseline_and_test_benchmark_separate(
     if not source.is_file():
         pytest.skip("requires the course-pinned LIBERO-Plus PDF")
     facts = ingest.ChunkFacts(
+        models=[
+            ingest.ModelFact(name="Ours (OpenVLA-OFT + PT)", page=8, aliases=["OpenVLA-OFT_m"],
+                             quote="Using this dataset, we conducted mixed fine-tuning starting from the official OpenVLA-OFT weights."),
+            ingest.ModelFact(name="OpenVLA-OFT_m", page=9, quote="OpenVLA-OFT_m"),
+            ingest.ModelFact(name="OpenVLA-OFTs", page=15,
+                             quote="B.2 OpenVLA (Kim et al., 2024) and OpenVLA-OFTs (Kim et al., 2025)"),
+        ],
         datasets=[
             ingest.DatasetFact(name="LIBERO-Plus", page=18, quote="test-only benchmark"),
-            ingest.DatasetFact(name="generalized dataset", page=8, quote="automated generalization pipeline"),
+            ingest.DatasetFact(name="LIBERO generalized training dataset", page=8, quote="automated generalization pipeline"),
             ingest.DatasetFact(name="LIBERO-Plus generalized training dataset", page=19, quote="wide range of task variations"),
         ],
         training=[
@@ -509,9 +516,74 @@ def test_post_training_references_keep_the_baseline_and_test_benchmark_separate(
         ],
     )
     ingest.resolve_post_training_references(ingest.Paper(source, ""), facts)
+    assert [(fact.name, fact.aliases) for fact in facts.models] == [
+        ("LIBERO-Plus post-trained OpenVLA-OFT", []), ("OpenVLA-OFT_m", []),
+    ]
     assert [fact.name for fact in facts.datasets] == ["LIBERO-Plus"] + ["LIBERO-Plus generalized training dataset"] * 2
     assert [(fact.model, fact.dataset) for fact in facts.training] == [
         ("LIBERO-Plus post-trained OpenVLA-OFT", "LIBERO-Plus generalized training dataset"),
         ("LIBERO-Plus post-trained OpenVLA-OFT", "LIBERO-Plus generalized training dataset"),
         ("OpenVLA-OFT_m", "LIBERO"),
     ]
+
+
+
+@pytest.mark.parametrize(("parts", "expected"), [
+    (["↓", "75.4", "↓", "72.4"], True),
+    (["↑37.2", "↑8.6", "—"], True),
+    (["Policy", "91.2", "↑", "4.5"], False),
+    (["76.5", "1.1", "4.1"], False),
+])
+def test_arrow_marked_comparison_rows(parts, expected):
+    assert _is_change_row([{"text": token} for token in parts]) is expected
+
+
+@pytest.mark.parametrize(("page", "label", "count", "examples"), [
+    (3, "Table 1", 80, [
+        ("OpenVLA", "Original", 76.5),
+        ("OpenVLA", "Camera", 1.1),
+        ("π 0 -fast", "Original", 85.5),
+    ]),
+    (9, "Table 2", 88, [
+        ("Openvla-OFT_m", "Total", 67.9),
+        ("Ours", "Total", 79.5),
+        ("Ours", "Camera", 92.8),
+    ]),
+])
+def test_comparison_tables_keep_primary_scores_and_exact_boxes(page, label, count, examples):
+    source = PAPERS / "2510.13626.pdf"
+    if not source.is_file():
+        pytest.skip("requires the course-pinned LIBERO-Plus PDF")
+    with pdfplumber.open(source) as doc:
+        view = doc.pages[page - 1]
+        table, = [table for table in extract_result_tables(view) if table.label == label]
+        assert len(table.cells) == count
+        assert len({(cell.model, cell.column) for cell in table.cells}) == count
+        for model, column, value in examples:
+            cell, = [cell for cell in table.cells if (cell.model, cell.column) == (model, column)]
+            assert cell.value == value
+            assert list(cell.bbox) in find_quote(view, cell.quote)
+
+
+def test_grounded_comparison_setup_corrects_benchmark_scope():
+    from kdbagent.result_conditions import grounded_table_setups
+
+    pdf = PAPERS / "2510.13626.pdf"
+    if not pdf.is_file():
+        pytest.skip("requires the course-pinned LIBERO-Plus PDF")
+    setups = grounded_table_setups(pdf)
+    assert set(setups) == {(3, "table 1"), (9, "table 2")}
+    for page, label, benchmark, total in [
+        (3, "table 1", "LIBERO", None), (9, "table 2", "LIBERO-Plus", "Perturbation"),
+    ]:
+        setup = setups[page, label]
+        with pdfplumber.open(pdf) as doc:
+            table, = [table for table in extract_result_tables(doc.pages[page - 1])
+                      if table.label.casefold() == label]
+        chunk = ingest.PdfChunk(pdf, [page], tables=[table], setup_pages=[ref.page for ref in setup.evidence])
+        facts = ingest.table_results(chunk, ingest.ChunkFacts(table_setups=[setup]), set())
+        assert len(facts) == len(table.cells)
+        assert all(fact.benchmark == fact.suite == benchmark for fact in facts)
+        matches = [fact for fact in facts if fact.model == "OpenVLA"
+                   and fact.value == (76.5 if page == 3 else 15.6)]
+        assert len(matches) == 1 and matches[0].perturbation == total
