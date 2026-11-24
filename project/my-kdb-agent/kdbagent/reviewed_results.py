@@ -1,15 +1,16 @@
-"""Replay source-reviewed table setups for papers already ingested in the lake."""
+"""Replay source-reviewed table setups or training links for ingested papers."""
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import json
 from pathlib import Path
 import sys
 
 import duckdb
 import pdfplumber
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 import yaml
 
 from kdb_tools.actions import Context, Failed
@@ -45,6 +46,20 @@ class Review(BaseModel):
 class Manifest(BaseModel):
     seeds: list[Path] = Field(default_factory=list)
     reviews: list[Review] = Field(min_length=1)
+
+
+class TrainingManifest(BaseModel):
+    paper: str = Field(pattern=r"^\d{4}\.\d{5}$")
+    training: list[ingest.TrainingFact] = Field(min_length=1)
+
+
+def _registered_paper(ctx: Context, paper_id: str) -> ingest.Paper:
+    pdf = ctx.root / "papers" / f"{paper_id}.pdf"
+    paper = ingest.Paper(pdf, ingest.sha256_of(pdf.read_bytes()))
+    registered = ctx.lake.con.execute("SELECT media FROM papers WHERE arxiv_id = ?", [paper_id]).fetchall()
+    if registered != [(paper.sha256,)]:
+        raise ValueError(f"Ingest the registered version of {paper_id} first.")
+    return paper
 
 
 def _seed_missing(ctx: Context, source: Path, apply: bool) -> None:
@@ -171,11 +186,8 @@ def _prepare(
 
     batch = []
     for paper_id, reviews in reviews_by_paper.items():
-        pdf = ctx.root / "papers" / f"{paper_id}.pdf"
-        paper = ingest.Paper(pdf, ingest.sha256_of(pdf.read_bytes()))
-        registered = ctx.lake.con.execute("SELECT media FROM papers WHERE arxiv_id = ?", [paper_id]).fetchall()
-        if registered != [(paper.sha256,)]:
-            raise ValueError(f"Ingest the registered version of {paper_id} first.")
+        paper = _registered_paper(ctx, paper_id)
+        pdf = paper.pdf
         occupied = ingest.written_result_cells(ctx, paper)
         facts = []
         model_facts = []
@@ -228,8 +240,44 @@ def _prepare(
     return batch
 
 
+def _check(ctx: Context, rows: list[str]) -> None:
+    checked = ingest.check(ctx, rows)
+    if checked.errors or checked.warnings:
+        findings = checked.errors + checked.warnings
+        raise Failed([f"{finding.rule} {finding.path}: {finding.message}" for finding in findings])
+
+
+def _replay_training(ctx: Context, manifest: TrainingManifest, *, apply: bool) -> None:
+    paper = _registered_paper(ctx, manifest.paper)
+    grounded = [(fact, ingest.locate_evidence(ctx, paper, fact)) for fact in manifest.training]
+    new_models = []
+    rows = ingest.build_training_rows(ctx, paper, grounded, {}, {}, new_models)
+    if new_models or len(rows) != len(grounded):
+        raise ValueError("Each reviewed training fact must identify a distinct link between existing entities.")
+
+    pending = {}
+    evidence_to_highlight = []
+    for iri, row in rows.items():
+        stored = ctx.lake.con.execute("SELECT evidence FROM trained_on WHERE iri = ?", [iri]).fetchone()
+        existing = json.loads(stored[0]) if stored and stored[0] else []
+        new_evidence = [source for source in row["evidence"] if source not in existing]
+        if new_evidence:
+            pending[iri] = {**row, "evidence": new_evidence}
+            evidence_to_highlight.extend(new_evidence)
+
+    print(f"{len(pending)} reviewed training links ready to write.")
+    if apply and pending:
+        ingest.highlight_facts(ctx, paper, [(fact, ref) for fact, ref in grounded if ref in evidence_to_highlight])
+        written = ingest.save_rows(ctx, "trained_on", pending)
+        _check(ctx, written)
+        print(f"Wrote {len(written)} reviewed training links. Validation and grounding passed.")
+
+
 def replay(ctx: Context, source: Path, *, apply: bool) -> None:
-    manifest = Manifest.model_validate_json(source.read_text())
+    manifest = TypeAdapter(Manifest | TrainingManifest).validate_json(source.read_text())
+    if isinstance(manifest, TrainingManifest):
+        _replay_training(ctx, manifest, apply=apply)
+        return
     for spec in manifest.seeds:
         _seed_missing(ctx, source.parent / spec, apply)
     batch = _prepare(ctx, manifest)
@@ -241,10 +289,7 @@ def replay(ctx: Context, source: Path, *, apply: bool) -> None:
         rows = ingest.write_rows(ctx, paper, [*model_facts, *facts])
         if sum(path.startswith("results/") for path in rows) != len(facts):
             raise ValueError(f"{paper.arxiv_id}: unexpected number of written results.")
-        checked = ingest.check(ctx, rows)
-        if checked.errors or checked.warnings:
-            findings = checked.errors + checked.warnings
-            raise Failed([f"{finding.rule} {finding.path}: {finding.message}" for finding in findings])
+        _check(ctx, rows)
     print(f"Added {count} reviewed results.")
 
 
@@ -253,7 +298,7 @@ def main() -> int:
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--kdb", type=Path)
-    parser.add_argument("--apply", action="store_true", help="seed missing terms and write reviewed results")
+    parser.add_argument("--apply", action="store_true", help="seed missing terms and write reviewed rows")
     args = parser.parse_args()
     config = args.config or lake.find_config()
     root = args.kdb or config.resolve().parent / "kdb"
